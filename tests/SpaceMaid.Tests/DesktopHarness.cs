@@ -107,12 +107,20 @@ public sealed partial class DesktopTests
         return directory?.FullName ?? throw new DirectoryNotFoundException("The repository could not be located.");
     }
 
+    private static void SetDesktopWidth(Window window, double width)
+    {
+        // Windows can cap even an offscreen window at the runner's desktop width.
+        // Give the main window the requested minimum before crossing a layout breakpoint.
+        if (window is MainWindow) window.MinWidth = width;
+        window.Width = width;
+    }
+
     private static void Render(Window window, string path, int width, int height)
     {
         var content = (FrameworkElement)window.Content;
         if (window.IsVisible)
         {
-            window.Width = width;
+            SetDesktopWidth(window, width);
             window.Height = Math.Max(window.MinHeight, height + 30);
             window.UpdateLayout();
         }

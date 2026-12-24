@@ -350,10 +350,10 @@ public sealed partial class DesktopTests
                     string appearance = theme == ThemeMode.Light ? "light" : "dark";
                     Render(window, Path.Join(FindRepository(), "artifacts", "ui", $"drive-location-{appearance}.png"), 1220, 940);
                     RenderMenu(drivePanel, Path.Join(FindRepository(), "artifacts", "ui", $"drive-picker-{(theme == ThemeMode.Light ? "light" : "dark")}.png"));
-                    window.Width = window.MinWidth; window.UpdateLayout(); drivePanel.UpdateLayout();
+                    SetDesktopWidth(window, 1020); window.UpdateLayout(); drivePanel.UpdateLayout();
                     Render(window, Path.Join(FindRepository(), "artifacts", "ui", $"drive-location-compact-{appearance}.png"), 1020, 820);
                     Assert.True(((ScrollViewer)window.FindName("PathScroll")).ActualWidth > 150);
-                    window.Width = 1220; window.UpdateLayout();
+                    SetDesktopWidth(window, 1220); window.UpdateLayout();
                 }
                 app.ThemeMode = ThemeMode.System;
 #pragma warning restore WPF0001
@@ -1012,8 +1012,10 @@ public sealed partial class DesktopTests
                     Assert.True(map.TranslatePoint(new Point(0, map.ActualHeight), (UIElement)window.Content).Y
                         <= detailPanel.TranslatePoint(new Point(), (UIElement)window.Content).Y + 1, "The nested map overlaps entry details.");
                     var exploreLayout = (Grid)window.FindName("ExplorePanel");
-                    window.Width = 1220;
+                    SetDesktopWidth(window, 1220);
                     window.UpdateLayout();
+                    Assert.True(((GridSplitter)window.FindName("ExplorerDivider")).IsVisible,
+                        $"Expected split view before narrowing the map. Explorer width: {exploreLayout.ActualWidth}.");
                     exploreLayout.ColumnDefinitions[0].Width = new(2, GridUnitType.Star);
                     Render(window, Path.Join(artifactRoot, "artifacts", "ui", $"framed-folders-narrow-{theme}.png"), 1220, 910);
                     var parentBand = map.Buttons.Single(button => ((SpaceContribution)button.DataContext).Name == "Github");

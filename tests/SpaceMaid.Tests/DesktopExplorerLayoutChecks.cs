@@ -30,7 +30,7 @@ public sealed partial class DesktopTests
         var detail = (StackPanel)window.FindName("EntryDetail");
         var rows = Assert.IsType<ExplorerRows>(tree.ItemsSource);
         listView.IsChecked = true;
-        window.Width = 1220;
+        SetDesktopWidth(window, 1220);
         window.UpdateLayout();
         ((ColumnDefinition)window.FindName("ListColumn")).Width = new(1, GridUnitType.Star);
         ((ColumnDefinition)window.FindName("MapColumn")).Width = new(1.1, GridUnitType.Star);
@@ -138,13 +138,13 @@ public sealed partial class DesktopTests
         Complete(window.InitializeExplorerAsync(CrowdedMapFixture(), [], default));
         Assert.False(((StackPanel)window.FindName("OtherLegend")).IsVisible);
         mapView.IsChecked = true;
-        window.Width = 1220;
+        SetDesktopWidth(window, 1220);
         window.UpdateLayout();
         Assert.True(((Button)window.FindName("ColumnsButton")).Focus());
-        window.Width = 1020;
+        SetDesktopWidth(window, 1020);
         window.UpdateLayout();
         Assert.True(mapView.IsKeyboardFocusWithin);
-        window.Width = 1220;
+        SetDesktopWidth(window, 1220);
         window.UpdateLayout();
         Assert.True(divider.IsKeyboardFocusWithin);
 #pragma warning disable WPF0001
