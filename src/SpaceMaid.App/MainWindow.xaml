@@ -329,23 +329,23 @@
               </Grid>
           </Border>
           <Grid x:Name="OpportunitiesPanel" Grid.Row="1" Visibility="Collapsed">
-            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
             <Grid Margin="2,0,2,10">
                 <Grid.Style><Style TargetType="Grid"><Style.Triggers><DataTrigger Binding="{Binding Visibility, ElementName=CleanupWorkspaceContent}" Value="Visible"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger></Style.Triggers></Style></Grid.Style>
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                <StackPanel x:Name="CleanupEstimate">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <Button x:Name="CleanupBrowserBack" Content="Back to cleanup" Click="CleanupBrowserBack_Click" VerticalAlignment="Top" Margin="0,0,14,0" Visibility="Collapsed" />
+                <StackPanel x:Name="CleanupEstimate" Grid.Column="1">
                     <WrapPanel><TextBlock Text="Storage found in cleanup categories" VerticalAlignment="Center" Margin="0,0,8,0" /><TextBlock x:Name="CandidateText" Text="—" FontWeight="SemiBold" VerticalAlignment="Center" /><TextBlock x:Name="CandidateCaption" Text="Estimate" FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0" /></WrapPanel>
                     <TextBlock Text="Includes items you may keep. Review a selection to estimate savings." FontSize="12" Opacity="0.8" TextWrapping="Wrap" Margin="0,4,12,0" />
                 </StackPanel>
-                <StackPanel Grid.Column="1" Margin="12,0,0,0">
+                <StackPanel Grid.Column="2" Margin="12,0,0,0">
                     <Button x:Name="OptimizationButton" Content="Optimization options…" Click="Optimization_Click" IsEnabled="False" ToolTipService.ShowOnDisabled="True" />
                     <TextBlock x:Name="OptimizationHint" Text="Scan first" FontSize="11" Margin="0,4,0,0" HorizontalAlignment="Right" AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
             </Grid>
-            <Button x:Name="CleanupBrowserBack" Grid.Row="1" Content="Back to cleanup" Click="CleanupBrowserBack_Click" HorizontalAlignment="Left" Margin="0,0,0,10" Visibility="Collapsed" />
-            <ContentControl x:Name="OpportunitiesContent" Grid.Row="2" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
-            <ContentControl x:Name="CleanupWorkspaceContent" Grid.Row="2" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Visibility="Collapsed" />
-            <StackPanel x:Name="OpportunitiesPlaceholder" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <ContentControl x:Name="OpportunitiesContent" Grid.Row="1" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+            <ContentControl x:Name="CleanupWorkspaceContent" Grid.Row="1" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Visibility="Collapsed" />
+            <StackPanel x:Name="OpportunitiesPlaceholder" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center">
               <TextBlock x:Name="OpportunitiesStatusText" Text="Loading Opportunities…" TextWrapping="Wrap" TextAlignment="Center" />
               <Button Content="Extensions" Click="Extensions_Click" HorizontalAlignment="Center" Margin="0,12,0,0" />
             </StackPanel>

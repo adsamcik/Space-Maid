@@ -73,7 +73,7 @@ public sealed partial class DesktopTests
         Exception? reviewFailure = null;
         var reviewTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(10), DispatcherPriority.Background, (_, _) =>
         {
-            if (app.Windows.OfType<RecycleFolderWindow>().FirstOrDefault() is not { } dialog) return;
+            if (app.Windows.OfType<RecycleFolderWindow>().FirstOrDefault(candidate => candidate.IsVisible) is not { } dialog) return;
             try
             {
                 Assert.Equal(scan.EntryPath(first), ((TextBox)dialog.FindName("TargetPath")).Text);

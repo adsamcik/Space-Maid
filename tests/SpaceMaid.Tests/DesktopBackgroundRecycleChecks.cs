@@ -81,10 +81,13 @@ public sealed partial class DesktopTests
             var reviewTarget = FolderDeletionTarget.CaptureCurrent(folder.FullName, 11);
             var repairTarget = window.Operations.Files.CaptureRecyclePermissionTarget(reviewTarget.ExportCapturedIdentity(), payload);
             var repairDialog = new RecycleFolderWindow(reviewTarget, repairTarget) { Owner = window };
-            repairDialog.ContentRendered += (_, _) => repairDialog.Close();
-            Render(repairDialog, Path.Join(artifactRoot, "artifacts", "ui", "recycle-permission-repair.png"), 520, 340);
-            Assert.Equal(payload, ((TextBox)repairDialog.FindName("TargetPath")).Text);
-            Assert.Contains(folder.FullName, ((TextBlock)repairDialog.FindName("SelectionNote")).Text);
+            try
+            {
+                Render(repairDialog, Path.Join(artifactRoot, "artifacts", "ui", "recycle-permission-repair.png"), 520, 340);
+                Assert.Equal(payload, ((TextBox)repairDialog.FindName("TargetPath")).Text);
+                Assert.Contains(folder.FullName, ((TextBlock)repairDialog.FindName("SelectionNote")).Text);
+            }
+            finally { repairDialog.Close(); }
             Assert.Equal("Replacement", File.ReadAllText(payload));
 
             using var replacedPermissions = new RecyclePermissionFixture(folder.FullName);

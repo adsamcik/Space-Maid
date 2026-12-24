@@ -193,12 +193,19 @@ public sealed partial class DesktopTests
         button.ContextMenu.IsOpen = false;
         PumpUntil(() => ((Grid)window.FindName("ExplorePanel")).IsEnabled, TimeSpan.FromSeconds(10));
         Assert.True(button.ContextMenu.IsEnabled);
-        Load(true); Assert.Equal("Name ↑", ((GridViewColumnHeader)window.FindName("NameHeader")).Content);
+        Load(true);
+        var columns = (GridView)window.FindName("TreeColumns");
+        Assert.Equal("Name ↑", ((GridViewColumnHeader)window.FindName("NameHeader")).Content);
+        Assert.Contains(columns.Columns, column => ReferenceEquals(column.Header, window.FindName("NameHeader")));
         ResetTreeColumns(window);
         ClickSort("AllocationHeader");
-        Load(false); Assert.Equal("Name ↑", ((GridViewColumnHeader)window.FindName("NameHeader")).Content);
-        var columns = (GridView)window.FindName("TreeColumns");
-        Assert.Contains(columns.Columns, column => ReferenceEquals(column.Header, window.FindName("NameHeader")));
+        Load(false);
+        // The primary size column follows the available measurement on a basic scan.
+        var sizeHeader = (GridViewColumnHeader)window.FindName("AllocationHeader");
+        Assert.Contains(columns.Columns, column => ReferenceEquals(column.Header, sizeHeader));
+        Assert.Equal("File size ↓", sizeHeader.Content);
+        var tree = (ListBox)window.FindName("SpaceTree");
+        Assert.Equal(new[] { "file-3.bin", "file-2.bin" }, tree.Items.Cast<ExplorerRow>().Skip(1).Select(row => row.Name));
 
         void Load(bool allocationData)
         {

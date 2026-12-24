@@ -550,9 +550,13 @@ public sealed partial class DesktopTests
                     menuConfirmationPath = ((TextBox)dialog.FindName("TargetPath")).Text;
                     dialog.Close();
                 }, Dispatcher.CurrentDispatcher);
-                capturedRecycle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                PumpUntil(() => scanButton.IsEnabled, TimeSpan.FromSeconds(10));
-                menuTimer.Stop();
+                try
+                {
+                    capturedRecycle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    // The Scan button stays available during background folder validation.
+                    PumpUntil(() => menuConfirmationPath is not null, TimeSpan.FromSeconds(10));
+                }
+                finally { menuTimer.Stop(); }
                 Assert.Equal(project, menuConfirmationPath); // Current selection is bin, menu was opened on its parent.
                 Assert.True(Directory.Exists(project));
                 RightClick(window, tree, keyboard: true);
