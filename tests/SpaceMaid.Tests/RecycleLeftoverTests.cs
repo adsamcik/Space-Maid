@@ -131,8 +131,7 @@ public sealed class RecycleLeftoverTests
         File.WriteAllText(file, "before");
         DateTime lastWrite = File.GetLastWriteTimeUtc(file);
         var review = Read(bin);
-        File.WriteAllText(file, "edited");
-        File.SetLastWriteTimeUtc(file, lastWrite);
+        EditAndRestoreWriteTime(file, lastWrite);
 
         var result = Assert.Single(Apply(review, recovery, true, "$Rfolder"));
         Assert.False(result.Completed);
@@ -195,8 +194,7 @@ public sealed class RecycleLeftoverTests
         File.WriteAllText(Path.Join(bin, "$Ipaired"), "new record");
         File.Move(Path.Join(bin, "$Rreplaced"), Path.Join(bin, "original"));
         File.WriteAllText(Path.Join(bin, "$Rreplaced"), "replacement");
-        File.WriteAllText(child, "edited");
-        File.SetLastWriteTimeUtc(child, written);
+        EditAndRestoreWriteTime(child, written);
         using var held = File.Open(Path.Join(bin, "$Rlocked"), FileMode.Open, FileAccess.Read, FileShare.Read);
 
         var results = Delete(review, "$Rpaired", "$Rreplaced", "$Rlocked", "$Rfolder");
@@ -226,6 +224,38 @@ public sealed class RecycleLeftoverTests
         Assert.True(Assert.Single(updates).Completed);
         Assert.False(File.Exists(Path.Join(fixture.Path, "$Rfirst")));
         Assert.Equal("second", File.ReadAllText(Path.Join(fixture.Path, "$Rsecond")));
+    }
+
+    [Fact]
+    [Trait("Stage", "System")]
+    public void RecentlyEditedDescendantAllowsRecoveryButBlocksPermanentDeletion()
+    {
+        using var fixture = new TestDirectory();
+        string nested = Directory.CreateDirectory(Path.Join(fixture.Path, "$Rfolder", "nested")).FullName;
+        string file = Path.Join(nested, "file.txt");
+        File.WriteAllText(file, "before");
+        DateTime cutoff = DateTime.UtcNow;
+        EditAndRestoreWriteTime(file, File.GetLastWriteTimeUtc(file));
+
+        var review = DiskAccess.Default.ReviewRecycleLeftoversAt(fixture.Path, cutoff, default);
+        var row = Assert.Single(review.Entries);
+        Assert.True(row.CanRecover, row.Blocked);
+        Assert.False(row.CanDelete);
+        Assert.Throws<IOException>(() => Delete(review, row.Name));
+        Assert.Equal("edited", File.ReadAllText(file));
+    }
+
+    private static void EditAndRestoreWriteTime(string path, DateTime original)
+    {
+        // Fixtures bypass the production 24-hour minimum age. Make sure the
+        // filesystem clock advances before restoring the original write time.
+        DateTime afterReview = DateTime.UtcNow;
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            File.WriteAllText(path, "edited");
+            return File.GetLastWriteTimeUtc(path) > afterReview;
+        }, TimeSpan.FromSeconds(2)));
+        File.SetLastWriteTimeUtc(path, original);
     }
 
     private static List<DiskAccess.RecycleLeftoverResult> Delete(DiskAccess.RecycleLeftoverReview review, params string[] names)

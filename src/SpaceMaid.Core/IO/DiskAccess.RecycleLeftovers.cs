@@ -90,6 +90,10 @@ public sealed partial class DiskAccess
                     ReadLeftoverTree(path, handle, record.Identity, scope.Volume, builder, revisions, 0, ref budget, token);
                     contents = builder.Build(path, "Recycle Bin metadata", TimeSpan.Zero, GC.GetTotalAllocatedBytes(), token);
                     if (contents.WarningCount > 0) blocked = "Linked, protected or shared contents. Recovery only.";
+                    // Editing a nested file need not update its ancestors. Require the
+                    // same quiet period for every revision used to authorize deletion.
+                    else if (revisions.Values.Any(time => time <= 0 || time > cutoff))
+                        blocked = "Folder contents recently changed or could not be dated. Recovery only.";
                     else if (contents.NameCount >= MaximumPermanentDeleteEntries) blocked = "Too many entries for one checked deletion. Recovery only.";
                 }
             }
