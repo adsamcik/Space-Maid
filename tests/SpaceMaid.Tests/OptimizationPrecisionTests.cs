@@ -162,7 +162,8 @@ public sealed class OptimizationPrecisionTests
     {
         using var fixture = new TestDirectory(); OptimizationTests.MakePython(fixture.Path, "module"); OptimizationTests.Age(fixture.Path);
         string original = Path.Join(fixture.Path, "__pycache__", "module.cpython-313.pyc"); byte[] bytes = File.ReadAllBytes(original);
-        string file = original.Replace("313", version, StringComparison.Ordinal); File.Move(original, file);
+        string file = Path.Join(fixture.Path, "__pycache__", $"module.cpython-{version}.pyc");
+        File.Move(original, file);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes, magic);
         BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(8), GeneratedResourceProof.PythonSourceHash(
             BinaryPrimitives.ReadUInt32LittleEndian(bytes), File.ReadAllBytes(Path.Join(fixture.Path, "module.py"))));
