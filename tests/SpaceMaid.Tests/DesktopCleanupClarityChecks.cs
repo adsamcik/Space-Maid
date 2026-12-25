@@ -77,7 +77,13 @@ public sealed partial class DesktopTests
             var kept = inspector.Entries.Single(entry => entry.Location.Path == recent.Output);
             Assert.False(kept.CanChoose);
             Assert.False(RowCheck(kept.Location.Path).IsEnabled);
-            ((ComboBox)workspace.FindName("ActionBox")).SelectedIndex = 1;
+            var options = (Expander)workspace.FindName("MoreOptions");
+            options.IsExpanded = true;
+            window.UpdateLayout();
+            var buildAction = (ComboBox)workspace.FindName("ActionBox");
+            Assert.True(buildAction.IsVisible);
+            buildAction.SelectedIndex = 1;
+            options.IsExpanded = false;
             WaitForWorkspacePlan(workspace, 30, action: BuildCleanupAction.PermanentlyDelete);
             Assert.True(permanent.IsVisible);
             Assert.Contains("No recovery", permanent.Text);

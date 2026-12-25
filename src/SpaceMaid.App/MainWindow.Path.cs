@@ -62,7 +62,7 @@ public partial class MainWindow
         }
         PathBar.ToolTip = path;
         if (!string.Equals(previousRoot, Path.GetPathRoot(path), StringComparison.OrdinalIgnoreCase))
-        { RefreshPathDriveSpace(); if (_startupOffered) _ = RefreshRecycleBinAsync(); }
+        { RefreshPathDriveSpace(); if (_initialized) _ = RefreshRecycleBinAsync(); }
     }
 
     private void UpdateDriveLocation()
@@ -188,7 +188,7 @@ public partial class MainWindow
                     path = PathNavigation.Normalize(input, _currentPath);
                     link = await Task.Run(() =>
                     {
-                        if ((DiskAccess.Default.GetAttributes(path) & FileAttributes.Directory) == 0)
+                        if ((Operations.Files.GetAttributes(path) & FileAttributes.Directory) == 0)
                             throw new IOException("Enter a folder path.");
                         token.ThrowIfCancellationRequested();
                         return scan?.FindEntry(path);
@@ -201,13 +201,16 @@ public partial class MainWindow
             }
             if (_closing) return false;
             EndPathEdit(); ExploreTab.IsChecked = true;
+            opened = true;
             if (!forceScan && ReferenceEquals(_snapshot, scan) && scan is not null && link is { } destination
+                && _explorer?.IsInRemovedBranch(destination) != true
                 && scan.Entry(destination) is { IsDirectory: true, IsPrimaryName: true } entry && !scan.IsUnmeasuredDirectory(entry.FileIndex))
                 await NavigateToEntryAsync(destination);
+            else if (forceScan && ReferenceEquals(_snapshot, scan) && scan is not null && link is not null)
+                opened = await ScanPathAsync(path);
             else
-            { SetScanTarget(path); await ScanCurrentPathAsync(); }
-            opened = true;
-            return true;
+            { SetScanTarget(path); opened = await ScanCurrentPathAsync(); }
+            return opened;
         }
         finally
         {
@@ -218,6 +221,7 @@ public partial class MainWindow
                 if (_editingPath) PathEditor.Focus();
                 else if (opened) FocusExplorerContent();
                 DrainExplorerRecheck();
+                TryRefreshAfterDeletions();
             }
         }
     }

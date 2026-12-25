@@ -44,6 +44,8 @@ public sealed partial class DesktopTests
         Assert.NotNull(((Image)photosView.FindName("LibraryIllustration")).Source);
         setStage("discovering and analyzing owned photos through the loaded extension and real tool broker");
         PumpUntil(() => !string.IsNullOrEmpty(((TextBlock)photosView.FindName("ToolText")).Text), TimeSpan.FromSeconds(10));
+        CheckPhotoDiscoveryUnavailableEmpty(window, photosView, fixture, artifactRoot, setStage);
+        CheckPhotoCollectionRecovery(window, photosView, fixture, artifactRoot, setStage);
         string photoFolder = Directory.CreateDirectory(Path.Join(fixture.Path, "photo-review")).FullName;
         string originalPhoto = Path.Join(photoFolder, "original.png"), copyPhoto = Path.Join(photoFolder, "copy.png");
         var sample = BitmapSource.Create(200, 100, 96, 96, PixelFormats.Bgra32, null,
@@ -112,6 +114,28 @@ public sealed partial class DesktopTests
         Assert.Null(photoFiles.SelectedItem); Assert.Equal(Visibility.Collapsed, ((Border)photosView.FindName("SelectionPanel")).Visibility);
         ((RadioButton)photosView.FindName("DuplicatesTab")).IsChecked = true;
         PumpUntil(() => photoFiles.Items.Count == 0 && Equals(((Button)photosView.FindName("EmptyActionButton")).Content, "Analyze photos"), TimeSpan.FromSeconds(3));
+        setStage("keeping completed photo comparisons useful when optional metadata is unavailable");
+        var collectionPicker = (ComboBox)photosView.FindName("CollectionList");
+        var collectionValue = collectionPicker.SelectedItem.GetType().GetProperty("Value")!.GetValue(collectionPicker.SelectedItem);
+        var jobType = photosView.GetType().Assembly.GetType("SpaceMaid.Extensions.Photos.PhotoJobStatus", throwOnError: true)!;
+        var metadataLimited = Activator.CreateInstance(jobType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            binder: null, args: ["Analysis", "CompletedWithMetadataLimitations", 2L, "Rich metadata unavailable for 2 objects; content comparison does not depend on ExifTool."], culture: null);
+        var updateEmpty = photosView.GetType().GetMethod("UpdateEmptyState", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var updateCoverage = photosView.GetType().GetMethod("UpdateCoverageNotice", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        updateEmpty.Invoke(photosView, [collectionValue, metadataLimited]);
+        updateCoverage.Invoke(photosView, [collectionValue, metadataLimited]);
+        Assert.Equal("No verified duplicates", ((TextBlock)photosView.FindName("EmptyTitle")).Text);
+        Assert.Equal("Browse photos", ((Button)photosView.FindName("EmptyActionButton")).Content);
+        Assert.Contains("Rich metadata unavailable", ((TextBlock)photosView.FindName("EmptyText")).Text);
+        Assert.Equal("Metadata limited", ((TextBlock)photosView.FindName("FreshnessText")).Text);
+        Render(window, Path.Join(artifactRoot, "artifacts", "ui", "photos-metadata-limited-empty.png"), 1220, 940);
+        var contentIncomplete = Activator.CreateInstance(jobType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            binder: null, args: ["Analysis", "NeedsAttention", 2L, "One content check was unavailable."], culture: null);
+        updateEmpty.Invoke(photosView, [collectionValue, contentIncomplete]);
+        updateCoverage.Invoke(photosView, [collectionValue, contentIncomplete]);
+        Assert.Equal("Analyze photos", ((Button)photosView.FindName("EmptyActionButton")).Content);
+        Assert.Equal("Comparison incomplete", ((TextBlock)photosView.FindName("EmptyTitle")).Text);
+        Assert.Equal("Needs attention", ((TextBlock)photosView.FindName("FreshnessText")).Text);
         var analyzePhotos = (Button)photosView.FindName("AnalyzeButton");
         ((Button)photosView.FindName("EmptyActionButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         PumpUntil(() => analyzePhotos.IsEnabled && ((TextBlock)photosView.FindName("StatusText")).Text.Contains("Analysis complete", StringComparison.Ordinal), TimeSpan.FromSeconds(10));
@@ -179,7 +203,20 @@ public sealed partial class DesktopTests
         ((RadioButton)photosView.FindName("DuplicatesTab")).IsChecked = true;
         PumpUntil(() => photoFiles.Items.Count == 2 && ((Image)photosView.FindName("SelectedPreview")).Source is not null, TimeSpan.FromSeconds(3));
         ((Button)photosView.FindName("RetainButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Contains("Review preference", ((TextBox)photosView.FindName("SelectionText")).Text);
+        var retainButton = (Button)photosView.FindName("RetainButton");
+        PumpUntil(() => retainButton.IsEnabled && (string)retainButton.Content == "Clear keep preference"
+            && ((TextBox)photosView.FindName("SelectionText")).Text.Contains("Review preference"), TimeSpan.FromSeconds(3));
+        var keptSelection = photoFiles.SelectedItem;
+        photoFiles.SelectedItem = photoFiles.Items.Cast<object>().First(item => !ReferenceEquals(item, keptSelection));
+        PumpUntil(() => (string)retainButton.Content == "Mark to keep", TimeSpan.FromSeconds(3));
+        photoFiles.SelectedItem = keptSelection;
+        PumpUntil(() => (string)retainButton.Content == "Clear keep preference"
+            && ((TextBox)photosView.FindName("SelectionText")).Text.Contains("Review preference"), TimeSpan.FromSeconds(3));
+        retainButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        PumpUntil(() => retainButton.IsEnabled && (string)retainButton.Content == "Mark to keep"
+            && !((TextBox)photosView.FindName("SelectionText")).Text.Contains("Review preference"), TimeSpan.FromSeconds(3));
+        retainButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        PumpUntil(() => retainButton.IsEnabled && (string)retainButton.Content == "Clear keep preference", TimeSpan.FromSeconds(3));
         Assert.True(((Expander)photosView.FindName("FileDetails")).IsExpanded);
         Assert.Equal(originalBytes, File.ReadAllBytes(originalPhoto)); Assert.Equal(originalBytes, File.ReadAllBytes(copyPhoto));
         Render(window, Path.Join(artifactRoot, "artifacts", "ui", "photos-duplicates.png"), 1220, 940);
@@ -253,5 +290,69 @@ public sealed partial class DesktopTests
             var value = display.GetType().GetProperty("Row")!.GetValue(display)!;
             return (string)value.GetType().GetProperty("Name")!.GetValue(value)!;
         }
+    }
+
+    private static void CheckPhotoCollectionRecovery(MainWindow window, FrameworkElement photosView, TestDirectory fixture,
+        string artifactRoot, Action<string> setStage)
+    {
+        setStage("repairing a moved photo collection and removing only its index");
+        var collectionProperty = photosView.GetType().GetProperty("Collection", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var selected = collectionProperty.GetValue(photosView)!;
+        string original = (string)selected.GetType().GetProperty("Root")!.GetValue(selected)!;
+        string moved = Path.Join(fixture.Path, "photo-collection-repaired"); Directory.Move(original, moved);
+        string recoveredPhoto = Path.Join(moved, "recovered.png");
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[] { 100, 120, 170, 255 }, 4)));
+        using (var output = File.Create(recoveredPhoto)) encoder.Save(output);
+        ((RadioButton)photosView.FindName("BrowseTab")).IsChecked = true;
+        Assert.True(((Button)photosView.FindName("CollectionOptionsButton")).IsEnabled);
+        var repair = (Task)photosView.GetType().GetMethod("ChangeCollectionLocationAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(photosView, [selected, moved])!;
+        PumpUntil(() => repair.IsCompleted, TimeSpan.FromSeconds(10)); repair.GetAwaiter().GetResult();
+        Assert.Equal(moved, ((TextBlock)photosView.FindName("CollectionPathText")).Text);
+        Assert.Single(((DataGrid)photosView.FindName("FileList")).Items.Cast<object>());
+        Assert.True(Directory.Exists(moved)); Assert.False(Directory.Exists(original));
+        Render(window, Path.Join(artifactRoot, "artifacts", "ui", "photos-collection-repaired.png"), 1220, 940);
+        selected = collectionProperty.GetValue(photosView)!;
+        var remove = (Task)photosView.GetType().GetMethod("RemoveCollectionIndexAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(photosView, [selected])!;
+        PumpUntil(() => remove.IsCompleted, TimeSpan.FromSeconds(10)); remove.GetAwaiter().GetResult();
+        Assert.Empty(((ComboBox)photosView.FindName("CollectionList")).Items);
+        Assert.True(File.Exists(recoveredPhoto)); Assert.Equal("Add folder", ((Button)photosView.FindName("EmptyActionButton")).Content);
+    }
+
+    private static void CheckPhotoDiscoveryUnavailableEmpty(MainWindow window, FrameworkElement photosView, TestDirectory fixture,
+        string artifactRoot, Action<string> setStage)
+    {
+        setStage("distinguishing unavailable photo discovery from a successfully empty folder");
+        string root = Directory.CreateDirectory(Path.Join(fixture.Path, "unavailable-photo-review")).FullName;
+        string disconnected = root + "-disconnected";
+        var add = (Task)photosView.GetType().GetMethod("AddFolderAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(photosView, [root])!;
+        PumpUntil(() => add.IsCompleted, TimeSpan.FromSeconds(10)); add.GetAwaiter().GetResult();
+        var title = (TextBlock)photosView.FindName("EmptyTitle");
+        var refresh = (Button)photosView.FindName("RefreshButton");
+        var action = (Button)photosView.FindName("EmptyActionButton");
+        Assert.Equal("No photos found", title.Text);
+        Directory.Move(root, disconnected);
+        try
+        {
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => refresh.IsEnabled && (title.Text == "Folder could not be fully checked" || title.Text == "Discovery incomplete"), TimeSpan.FromSeconds(10));
+            foreach (var mode in new[] { "FamiliesTab", "DuplicatesTab", "BrowseTab" })
+            {
+                ((RadioButton)photosView.FindName(mode)).IsChecked = true;
+                var page = (Task)photosView.GetType().GetMethod("LoadPageAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(photosView, null)!;
+                PumpUntil(() => page.IsCompleted, TimeSpan.FromSeconds(3)); page.GetAwaiter().GetResult();
+                Assert.Equal("Refresh", action.Content);
+                Assert.True(title.Text is "Folder could not be fully checked" or "Discovery incomplete", title.Text);
+                Assert.DoesNotContain("No supported photo", ((TextBlock)photosView.FindName("EmptyText")).Text);
+                Assert.Equal(Visibility.Visible, ((TextBlock)photosView.FindName("FreshnessText")).Visibility);
+            }
+            Render(window, Path.Join(artifactRoot, "artifacts", "ui", "photos-unavailable-empty.png"), 1220, 940);
+        }
+        finally { Directory.Move(disconnected, root); }
+        action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        PumpUntil(() => refresh.IsEnabled && title.Text == "No photos found", TimeSpan.FromSeconds(10));
+        Assert.Equal(Visibility.Collapsed, ((TextBlock)photosView.FindName("FreshnessText")).Visibility);
     }
 }

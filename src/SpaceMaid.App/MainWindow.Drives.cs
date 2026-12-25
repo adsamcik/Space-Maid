@@ -34,6 +34,7 @@ public partial class MainWindow
     private async Task LoadDriveChoicesAsync()
     {
         await InitializeDriveHistoryAsync();
+        if (_driveHistory?.Error is not null) await _driveHistory.LoadAsync();
         if (_closing) return;
         DrivePickerNote.Text = _availableDrives.Count == 0 ? "Loading drives…" : "";
         try
@@ -167,7 +168,12 @@ public partial class MainWindow
         finally
         {
             _openingPath = false;
-            if (!_closing) { UpdatePathAvailability(_work is not null); DrainExplorerRecheck(); }
+            if (!_closing)
+            {
+                UpdatePathAvailability(_work is not null);
+                DrainExplorerRecheck();
+                TryRefreshAfterDeletions();
+            }
         }
     }
 

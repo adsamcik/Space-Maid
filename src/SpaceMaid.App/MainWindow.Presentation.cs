@@ -26,7 +26,7 @@ public partial class MainWindow
     {
         var selected = scan.Entry(link);
         var folder = mapFolder is { } folderLink ? scan.Entry(folderLink)
-            : selected.IsDirectory && selected.IsPrimaryName ? selected : scan.Entry(scan.PrimaryLink(selected.ParentIndex));
+            : selected.IsDirectory && selected.IsPrimaryName && (selected.ParentIndex < 0 || explorer.RemovalFor(link) is null) ? selected : scan.Entry(scan.PrimaryLink(selected.ParentIndex));
         bool useAllocation = explorer.UseAllocation;
         PreparedChildOrder(scan, folder.FileIndex, childOrders, column, descending, useAllocation, token);
         var children = MapOrder(folder.FileIndex);
@@ -60,7 +60,7 @@ public partial class MainWindow
         var (scan, preferLogicalSize, selected, expanded, folder, childCount, contributions) = presentation;
         bool useAllocation = scan.HasAllocationData && !preferLogicalSize;
         long total = folder.AttributedBytes(useAllocation);
-        EntryDetail.DataContext = new ExplorerRow(scan, selected, 0, expanded) { PreferLogicalSize = preferLogicalSize };
+        EntryDetail.DataContext = new ExplorerRow(scan, selected, 0, expanded) { PreferLogicalSize = preferLogicalSize, Removal = _explorer?.RemovalFor(selected.LinkIndex) };
         EntryDetail.Visibility = Visibility.Visible;
         ShowPath(scan.EntryPath(folder.LinkIndex)!);
         SelectedEntryPath.Visibility = scan.EntryPath(selected.LinkIndex) == _currentPath ? Visibility.Collapsed : Visibility.Visible;
@@ -144,7 +144,7 @@ public partial class MainWindow
             button.ContextMenu = new ContextMenu();
             button.ContextMenuOpening += (_, args) =>
             {
-                if (!PrepareFolderMenu(button.ContextMenu, scan, contribution.Link)) args.Handled = true;
+                if (!PrepareEntryMenu(button.ContextMenu, scan, contribution.Link)) args.Handled = true;
             };
         }
         button.Click += async (_, _) =>
@@ -158,6 +158,7 @@ public partial class MainWindow
             {
                 await BrowseAsync(async cancellation =>
                 {
+                    if (_explorer!.IsInRemovedBranch(folder.LinkIndex)) return;
                     var ancestors = AncestorLinks(scan, folder.LinkIndex);
                     while (ancestors.TryPop(out int ancestor))
                         if (!_explorer!.IsExpanded(ancestor))

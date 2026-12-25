@@ -60,21 +60,37 @@ public partial class MainWindow
 
     private async void Explore_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Delete || Keyboard.Modifiers != ModifierKeys.None || e.IsRepeat
+        if (e.Key != Key.Delete || Keyboard.Modifiers is not (ModifierKeys.None or ModifierKeys.Shift) || e.IsRepeat
             || ExploreTab.IsChecked != true) return;
         // Delete in a path field retains normal text-selection behavior.
         for (DependencyObject? source = e.OriginalSource as DependencyObject; source is not null;
              source = VisualTreeHelper.GetParent(source))
             if (source is TextBoxBase) return;
+        if (e.OriginalSource is not DependencyObject origin) return;
+        var container = ItemsControl.ContainerFromElement(SpaceTree, origin) as ListBoxItem;
+        if (!ReferenceEquals(origin, SpaceTree) && container is not { IsSelected: true }) return;
         e.Handled = true;
-        await RecycleSelectedFoldersAsync();
+        var selected = SelectedTreeRows();
+        if (_selectionIsGroup)
+        {
+            StatusText.Text = "Grouped entries cannot be deleted. Select an individual file or folder in the tree.";
+            return;
+        }
+        if (Keyboard.Modifiers == ModifierKeys.Shift)
+        {
+            if (selected.Length == 1) await DeleteEntryAsync(selected[0].Scan, selected[0].Entry.LinkIndex, permanent: true);
+            else StatusText.Text = "Select one file or folder to delete permanently.";
+        }
+        else if (selected.Length == 1 && !selected[0].Entry.IsDirectory)
+            await DeleteEntryAsync(selected[0].Scan, selected[0].Entry.LinkIndex);
+        else await RecycleSelectedFoldersAsync();
     }
 
     internal async Task<RecycleResult?> DeleteSelectedFolderAsync() => (await RecycleSelectedFoldersAsync()).FirstOrDefault();
 
     internal Task<RecycleResult?[]> RecycleSelectedFoldersAsync()
     {
-        if (_snapshot is not { } scan || !CanUseFolderMenu(scan)) return Task.FromResult<RecycleResult?[]>([]);
+        if (_snapshot is not { } scan || !CanOpenEntryMenu(scan)) return Task.FromResult<RecycleResult?[]>([]);
         if (_selectionIsGroup)
         {
             StatusText.Text = "Grouped entries cannot be deleted. Select an exact folder in the tree.";
@@ -94,8 +110,17 @@ public partial class MainWindow
         if (_recycleCheck is not null) return "Finish the current recycle confirmation first.";
         if (FolderDeletionTarget.SelectionBlockReason(scan, link) is { } blocked) return blocked;
         string path = scan.EntryPath(link)!;
-        return PendingRecyclePaths().Any(pending => RecyclePathsOverlap(pending, path))
+        if (_explorer?.IsInRemovedBranch(link) == true) return "This item was removed. Recheck its parent to refresh.";
+        return AllPendingPaths().Any(pending => RecyclePathsOverlap(pending, path))
             ? "This folder overlaps a pending recycle request." : null;
+    }
+
+    private IEnumerable<string> AllPendingPaths()
+    {
+        foreach (var path in PendingRecyclePaths()) yield return path;
+        if (_activeDeletion is { } active) yield return active.Path;
+        foreach (var job in _pendingDeletions) yield return job.Path;
+        foreach (var path in _checkingDeletionPaths) yield return path;
     }
 
     private IEnumerable<string> PendingRecyclePaths()
@@ -108,7 +133,7 @@ public partial class MainWindow
 
     private async Task<RecycleResult?[]> DeleteFoldersAsync(ScanSnapshot scan, int[] links)
     {
-        if (!CanUseFolderMenu(scan) || links.Length == 0) return [];
+        if (!CanOpenEntryMenu(scan) || links.Length == 0 || links.Any(link => _explorer?.IsInRemovedBranch(link) == true)) return [];
         if (_recycleCheck is not null)
         {
             StatusText.Text = "Finish the current recycle confirmation first.";
@@ -128,7 +153,7 @@ public partial class MainWindow
         RecycleSelectionReview review;
         try
         {
-            var pending = PendingRecyclePaths().ToArray();
+            var pending = AllPendingPaths().ToArray();
             var files = Operations.Files;
             var token = _extensionLifetime.Token;
             review = await Task.Run(() => PrepareRecycleSelection(scan, links, pending, files, token), token);
@@ -149,6 +174,8 @@ public partial class MainWindow
             confirmation.Owner = this;
             if (confirmation.ShowDialog() != true || _closing)
                 return [];
+            if (review.Targets.Any(target => AllPendingPaths().Any(path => RecyclePathsOverlap(path, target.Path))))
+            { StatusText.Text = "Selection overlaps a pending deletion. Review the folders again."; return []; }
         }
         catch (OperationCanceledException) when (_closing) { return []; }
         catch (Exception error) when (IsRecycleError(error))
@@ -173,6 +200,7 @@ public partial class MainWindow
         _lockedRecycleTargets.RemoveAll(target => jobs.Any(job => RecyclePathsOverlap(target.Path, job.Target.Path)));
         _recycleRepairTargets.RemoveAll(target => jobs.Any(job => RecyclePathsOverlap(target.Folder.Path, job.Target.Path)));
         foreach (var job in jobs) _queuedRecycles.Add(job);
+        _deletionRefreshCancellation?.Cancel();
         _recycleRefreshWork?.Cancel();
         SignalRecycleStateChange();
         if (_recycleTask is null)
@@ -183,8 +211,8 @@ public partial class MainWindow
         UpdateRecycleActivity();
     }
 
-    private bool CanReviewRecycleRecovery => _recycleTask is null
-        && _recycleCheck is null && ExploreTab.IsChecked == true && _snapshot is { } scan && CanUseFolderMenu(scan);
+    private bool CanReviewRecycleRecovery => !HasDeletionWork && _recycleTask is null
+        && _recycleCheck is null && ExploreTab.IsChecked == true && _snapshot is { } scan && CanOpenEntryMenu(scan);
     private bool CanRetryRecycleWithAdministrator => AdministratorRetryTarget is not null && CanReviewRecycleRecovery;
 
     private (FolderDeletionTarget Folder, RecyclePermissionTarget Item)? SelectedRecycleRepair
@@ -376,7 +404,7 @@ public partial class MainWindow
 
             if (_closing) return;
             SummarizeRecycling(attempts);
-            if (_startupOffered) _ = RefreshRecycleBinAsync();
+            if (_initialized) _ = RefreshRecycleBinAsync();
             if (_work is null) ShowActionLog(log);
             ShowActionLogError(log);
             foreach (var attempt in attempts) attempt.Job.Completion.TrySetResult(attempt.Result);
@@ -389,7 +417,7 @@ public partial class MainWindow
             _recycleTask = null;
             _queuedRecyclesCancelled = _queuedRecyclesRemoved = 0;
             SignalRecycleStateChange();
-            if (!_closing) { UpdateRecycleActivity(); UpdateUpdateButton(); RefreshDeferredRecycleGroups(); }
+            if (!_closing) { UpdateRecycleActivity(); UpdateUpdateButton(); RefreshDeferredRecycleGroups(); TryRefreshAfterDeletions(); }
         }
     }
 
@@ -471,6 +499,13 @@ public partial class MainWindow
         catch (Exception ex) when (IsRecycleError(ex))
         {
             await Task.Run(() => log.Record("recycle-failed", new { target.Path, Error = ex.ToString() }));
+            if (ex is RecycleUnavailableException refusal && !_closing && !token.IsCancellationRequested)
+            {
+                var refused = new EntryDeletionJob(target.Path, permanent: false) { Target = target };
+                refused.SetState(EntryDeletionState.RecycleRefused, RecycleRefusalDetail(refusal));
+                _deletionJobs.Insert(RunningAndWaitingDeletions, refused);
+                UpdateDeletionQueue();
+            }
             if (ex is FolderRecycler.RepairablePermissionException denied && !token.IsCancellationRequested)
             {
                 try
@@ -531,7 +566,12 @@ public partial class MainWindow
                 await Task.Run(() => log.Record("recycle-refresh-failed", new { Error = ex.ToString() }));
                 await WaitForRecycleRefreshAsync(token);
                 if (!ReferenceEquals(_snapshot, scan)) continue;
-                MarkScanStale("Scan out of date. Recheck or rescan to update results.", requests);
+                if (ScanRechecker.RequiresFullRescan(ex))
+                {
+                    MarkScanStale("Scan out of date. Rescan inventory to update results.", [new(scan.RootPath)]);
+                    OfferFullInventoryRescan(scan);
+                }
+                else MarkScanStale("Scan out of date. Recheck or rescan to update results.", requests);
                 return;
             }
         }

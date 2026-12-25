@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
 using System.Reflection;
@@ -99,15 +100,27 @@ public sealed partial class DesktopTests
                 window.ShowInTaskbar = false;
                 window.WindowStartupLocation = WindowStartupLocation.Manual;
                 window.Left = -10000; window.Top = -10000;
-                Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
-                {
-                    foreach (var choice in app.Windows.OfType<StartupWindow>().ToArray()) choice.Close();
-                }));
                 window.Show();
-                // Startup uses a modal choice and asynchronous extension loading.
-                // Begin interactions only once both have finished, so their
-                // focus changes cannot interrupt the path editor assertions.
-                PumpUntil(() => window.ExtensionsReady && !app.Windows.OfType<StartupWindow>().Any(), TimeSpan.FromSeconds(15));
+                PumpUntil(() => window.ExtensionsReady, TimeSpan.FromSeconds(15));
+                Assert.Same(window, Assert.Single(app.Windows.Cast<Window>()));
+                Assert.True(((FrameworkElement)window.FindName("ExploreStart")).IsVisible);
+                Assert.True(((Button)window.FindName("ScanButton")).IsEnabled);
+                Assert.False(((FrameworkElement)window.FindName("ScannedSizeText")).IsVisible);
+                var initialWindowSize = (window.Width, window.Height);
+                Render(window, Path.Join(FindRepository(), "artifacts", "ui", "explore-first-open.png"), 1020, 820);
+                (window.Width, window.Height) = initialWindowSize;
+                if (Environment.GetEnvironmentVariable("SPACEMAID_DESKTOP_WORKFLOW") == "icons")
+                {
+                    BeginWorkflow("Windows 10 icon fallback");
+                    CheckIconFallback(window, FindRepository());
+                    return;
+                }
+                if (Environment.GetEnvironmentVariable("SPACEMAID_DESKTOP_WORKFLOW") == "folder-deletion")
+                {
+                    BeginWorkflow("Explore file and folder deletion");
+                    CheckExploreDeletion(window, app, FindRepository());
+                    return;
+                }
                 if (Environment.GetEnvironmentVariable("SPACEMAID_DESKTOP_WORKFLOW") == "sidebar")
                 {
                     BeginWorkflow("Sidebar navigation and extension icons");
@@ -260,7 +273,8 @@ public sealed partial class DesktopTests
                 Assert.Null(typeof(MainWindow).GetField("_snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window));
                 Assert.Empty(Directory.Exists(window.LogDirectory) ? Directory.GetFiles(window.LogDirectory, "*.jsonl") : []);
                 SetStage("keeping the fast-scan enable button in sync with session state");
-                var enableFast = (Button)window.FindName("ElevateButton");
+                var moreOptions = (Button)window.FindName("MoreButton");
+                var enableFast = Assert.Single(moreOptions.ContextMenu.Items.OfType<MenuItem>(), item => Equals(item.Header, "Enable fast scanning"));
                 var fastFlag = typeof(MainWindow).GetField("_fastEnabled", BindingFlags.Instance | BindingFlags.NonPublic)!;
                 var availableVisibility = Elevation.IsAdministrator ? Visibility.Collapsed : Visibility.Visible;
                 Assert.Equal(availableVisibility, enableFast.Visibility);
@@ -488,9 +502,13 @@ public sealed partial class DesktopTests
                 Assert.Equal(project, Assert.IsType<ExplorerRow>(tree.SelectedItem).Path);
                 Assert.Equal(rootMapTotal, window.CurrentPath);
                 PumpUntil(() => tree.ContextMenu.Items.Cast<MenuItem>().All(i => !Equals(i.Header, "Checking cloud availability…")), TimeSpan.FromSeconds(3));
-                Assert.Equal(new[] { "Open in File Explorer", "Move to Recycle Bin", "Recheck this folder" }, tree.ContextMenu.Items.Cast<MenuItem>().Select(i => i.Header));
+                Assert.Equal(new[] { "Open in File Explorer", "Move to Recycle Bin", "Delete permanently…", "Recheck this folder" },
+                    tree.ContextMenu.Items.Cast<MenuItem>().Select(i => i.Header));
                 Assert.True(tree.ContextMenu.Items.Cast<MenuItem>().All(i => i.IsEnabled));
                 var capturedRecycle = (MenuItem)tree.ContextMenu.Items[1];
+                var capturedDelete = (MenuItem)tree.ContextMenu.Items[2];
+                Assert.Equal("Delete", capturedRecycle.InputGestureText);
+                Assert.Equal("Shift+Delete", capturedDelete.InputGestureText);
                 tree.ContextMenu.IsOpen = false;
                 var rootMap = (TreemapPanel)window.FindName("SpaceMap");
                 var projectTile = rootMap.Buttons.Single(b => ((SpaceContribution)b.DataContext).Path == project);
@@ -498,7 +516,7 @@ public sealed partial class DesktopTests
                 PumpUntil(() => projectTile.ContextMenu.IsOpen, TimeSpan.FromSeconds(2));
                 Assert.Equal(rootMapTotal, window.CurrentPath);
                 PumpUntil(() => projectTile.ContextMenu.Items.Cast<MenuItem>().All(i => !Equals(i.Header, "Checking cloud availability…")), TimeSpan.FromSeconds(3));
-                Assert.Equal(3, projectTile.ContextMenu.Items.Count);
+                Assert.Equal(4, projectTile.ContextMenu.Items.Count);
                 projectTile.ContextMenu.IsOpen = false;
 
                 SetStage("revealing a map folder beneath a collapsed tree branch");
@@ -545,14 +563,14 @@ public sealed partial class DesktopTests
                 string? menuConfirmationPath = null;
                 var menuTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(10), DispatcherPriority.Background, (_, _) =>
                 {
-                    var dialog = app.Windows.OfType<RecycleFolderWindow>().FirstOrDefault();
+                    var dialog = app.Windows.OfType<PermanentDeleteWindow>().FirstOrDefault();
                     if (dialog is null) return;
                     menuConfirmationPath = ((TextBox)dialog.FindName("TargetPath")).Text;
                     dialog.Close();
                 }, Dispatcher.CurrentDispatcher);
                 try
                 {
-                    capturedRecycle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    capturedDelete.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                     // The Scan button stays available during background folder validation.
                     PumpUntil(() => menuConfirmationPath is not null, TimeSpan.FromSeconds(10));
                 }
@@ -587,13 +605,11 @@ public sealed partial class DesktopTests
                     .Single(b => Equals(b.Content, "Move to Recycle Bin"));
                 Assert.False(clean.IsEnabled);
                 Assert.Equal(bin, Assert.IsType<CleanupReviewRow>(Assert.Single(((ListBox)review.FindName("LocationList")).Items.Cast<object>())).Path);
-                var startup = new StartupWindow();
                 var details = new ScanDetailsWindow(scan, TimeSpan.FromMilliseconds(4), TimeSpan.FromMilliseconds(8));
                 Assert.Contains("files", ((TextBlock)details.FindName("CountsText")).Text);
                 Assert.Equal("No skipped-path warnings", ((TextBlock)details.FindName("CoverageText")).Text);
-                Assert.Contains(Descendants(startup.Content as DependencyObject).OfType<Button>(), b => Equals(b.Content, "Continue without admin"));
 
-                SetStage("confirming the live folder with a scan estimate after invalidation");
+                SetStage("confirming a folder from its scan estimate after invalidation");
                 var returnToFolder = window.NavigateToEntryAsync(explorer.Scan.PrimaryLink(row.Item.DirectoryIndex));
                 PumpUntil(() => returnToFolder.IsCompleted, TimeSpan.FromSeconds(10));
                 returnToFolder.GetAwaiter().GetResult();
@@ -602,40 +618,39 @@ public sealed partial class DesktopTests
                 RightClick(window, tree, keyboard: true);
                 PumpUntil(() => tree.ContextMenu.IsOpen, TimeSpan.FromSeconds(2));
                 Assert.True(((MenuItem)tree.ContextMenu.Items[1]).IsEnabled);
+                var deletePermanently = (MenuItem)tree.ContextMenu.Items[2];
+                Assert.True(deletePermanently.IsEnabled);
                 RenderMenu(tree.ContextMenu, Path.Join(FindRepository(), "artifacts", "ui", "stale-folder-menu.png"));
                 tree.ContextMenu.IsOpen = false;
                 Exception? confirmationFailure = null;
                 bool confirmed = false;
                 var confirmationTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(10), DispatcherPriority.Background, (_, _) =>
                 {
-                    var dialog = app.Windows.OfType<RecycleFolderWindow>().FirstOrDefault();
+                    var dialog = app.Windows.OfType<PermanentDeleteWindow>().FirstOrDefault();
                     if (dialog is null) return;
                     try
                     {
                         Assert.Equal(bin, ((TextBox)dialog.FindName("TargetPath")).Text);
-                        Assert.True(((Button)dialog.FindName("KeepButton")).IsDefault);
-                        Assert.True(((Button)dialog.FindName("KeepButton")).IsCancel);
-                        Assert.Equal("Cancel", ((Button)dialog.FindName("KeepButton")).Content);
+                        Assert.True(((Button)dialog.FindName("CancelButton")).IsDefault);
+                        Assert.True(((Button)dialog.FindName("CancelButton")).IsCancel);
                         Assert.Equal("bin", ((TextBlock)dialog.FindName("TargetName")).Text);
                         Assert.False(((Expander)dialog.FindName("DeletionDetails")).IsExpanded);
                         Assert.Equal(Visibility.Collapsed, ((TextBlock)dialog.FindName("PartialScanNote")).Visibility);
-                        Assert.Equal("8 KiB · Estimate", ((TextBlock)dialog.FindName("TargetSize")).Text);
-                        Render(dialog, Path.Join(FindRepository(), "artifacts", "ui", "recycle-rechecked.png"), 520, 300);
+                        Assert.Equal("8 KiB on disk", ((TextBlock)dialog.FindName("TargetSize")).Text);
+                        Render(dialog, Path.Join(FindRepository(), "artifacts", "ui", "permanent-delete-estimate.png"), 520, 300);
                         confirmed = true;
                     }
                     catch (Exception ex) { confirmationFailure = ex; }
                     finally { dialog.Close(); }
                 }, Dispatcher.CurrentDispatcher);
-                var deleteKey = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(tree), Environment.TickCount, Key.Delete)
-                    { RoutedEvent = Keyboard.PreviewKeyDownEvent };
-                tree.RaiseEvent(deleteKey);
+                deletePermanently.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 PumpUntil(() => confirmed || confirmationFailure is not null, TimeSpan.FromSeconds(10));
                 confirmationTimer.Stop();
                 if (confirmationFailure is not null) throw confirmationFailure;
-                Assert.True(deleteKey.Handled, $"Explore: {((RadioButton)window.FindName("ExploreTab")).IsChecked}; modifiers: {Keyboard.Modifiers}; repeat: {deleteKey.IsRepeat}; source: {deleteKey.OriginalSource?.GetType().Name}");
                 Assert.True(confirmed);
                 Assert.True(Directory.Exists(bin));
                 Assert.Equal(16384, new FileInfo(Path.Join(bin, "sample.dll")).Length);
+                Assert.False(Assert.IsType<ExplorerRow>(tree.SelectedItem).IsRemoved);
                 Assert.Contains("OUT OF DATE", ((TextBlock)window.FindName("TreeNote")).Text);
                 File.WriteAllBytes(Path.Join(bin, "sample.dll"), new byte[8192]);
                 BuildActivityFixture.AgeProject(project);
@@ -649,17 +664,52 @@ public sealed partial class DesktopTests
                 Assert.False(fieldKey.Handled);
 
                 SetStage("recycling a fixture through the actual UI after invalidation");
-                var approveTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(10), DispatcherPriority.Background, (_, _) =>
+                var originalRows = Assert.IsType<ExplorerRows>(tree.ItemsSource);
+                Exception? recycledRowFailure = null;
+                Task? backgroundBrowse = null;
+                NotifyCollectionChangedEventHandler observeRecycle = (_, change) =>
                 {
-                    var dialog = app.Windows.OfType<RecycleFolderWindow>().FirstOrDefault();
-                    if (dialog is not null) ((Button)dialog.FindName("RecycleButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if (change.NewItems is not { Count: 1 } || change.NewItems[0] is not ExplorerRow { Removal: EntryRemoval.Recycled } removed) return;
+                    _ = window.Dispatcher.InvokeAsync(() =>
+                    {
+                        try
+                        {
+                            Assert.False(Directory.Exists(bin));
+                            Assert.Equal(bin, removed.Path);
+                            Assert.Equal("—", removed.Allocated);
+                            Assert.True(tree.IsEnabled);
+                            Assert.True(scanButton.IsEnabled);
+                            Assert.Same(originalRows, tree.ItemsSource);
+                            window.UpdateLayout();
+                            var row = Assert.IsType<ListViewItem>(tree.ItemContainerGenerator.ContainerFromItem(removed));
+                            var name = Descendants(row).OfType<TextBlock>().Single(block => block.Text == removed.Name);
+                            Assert.Contains(name.TextDecorations, decoration => decoration.Location == TextDecorationLocation.Strikethrough);
+                            RenderMenu(tree, Path.Join(FindRepository(), "artifacts", "ui", "explorer-folder-recycled.png"), window.Background);
+                            backgroundBrowse = window.NavigateToEntryAsync(-1);
+                        }
+                        catch (Exception ex) { recycledRowFailure = ex; }
+                    }, DispatcherPriority.Loaded);
+                };
+                originalRows.CollectionChanged += observeRecycle;
+                bool unexpectedWarning = false;
+                var warningTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(10), DispatcherPriority.Background, (_, _) =>
+                {
+                    var dialog = app.Windows.OfType<PermanentDeleteWindow>().FirstOrDefault();
+                    if (dialog is null) return;
+                    unexpectedWarning = true;
+                    dialog.Close();
                 }, Dispatcher.CurrentDispatcher);
-                var recycleTask = window.DeleteSelectedFolderAsync();
-                PumpUntil(() => recycleTask.IsCompleted, TimeSpan.FromSeconds(10));
-                approveTimer.Stop();
+                var recycleTask = window.DeleteSelectedEntryAsync();
+                PumpUntil(() => recycleTask.IsCompleted && window.ExploreDeletionsIdle, TimeSpan.FromSeconds(10));
+                warningTimer.Stop();
+                originalRows.CollectionChanged -= observeRecycle;
                 var recycled = Assert.IsType<RecycleResult>(recycleTask.GetAwaiter().GetResult());
                 try
                 {
+                    Assert.False(unexpectedWarning);
+                    if (recycledRowFailure is not null) throw recycledRowFailure;
+                    Assert.NotNull(backgroundBrowse);
+                    Assert.True(backgroundBrowse.IsCompletedSuccessfully);
                     Assert.False(Directory.Exists(bin));
                     Assert.Contains("Updated", ((TextBlock)window.FindName("StatusText")).Text);
                     Assert.Contains("Partial refresh", ((TextBlock)window.FindName("TreeNote")).Text);
@@ -667,13 +717,17 @@ public sealed partial class DesktopTests
                     Assert.False(((Button)OpportunityControl(window, "ReviewButton")).IsEnabled);
                     var updatedRows = Assert.IsType<ExplorerRows>(tree.ItemsSource);
                     Assert.Null(updatedRows.Scan.FindEntry(bin));
-                    Assert.Equal(project, Assert.IsType<ExplorerRow>(tree.SelectedItem).Path);
+                    Assert.Equal(fixture.Path, Assert.IsType<ExplorerRow>(tree.SelectedItem).Path);
                     Assert.True(updatedRows.IsExpanded(updatedRows.Scan.FindEntry(project)!.Value));
                     Assert.Equal("Size on disk ↓", ((GridViewColumnHeader)window.FindName("AllocationHeader")).Content);
                     capturedRecycle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                     Assert.True(scanButton.IsEnabled); // Captured old-scan actions cannot operate on the refreshed inventory.
                 }
                 finally { DeletionTests.RestoreFixture(Assert.IsType<string>(recycled.RecycledPath), bin); }
+                if (Environment.GetEnvironmentVariable("SPACEMAID_DESKTOP_WORKFLOW") == "folder-recycling") return;
+                var returnToProject = window.NavigateToEntryAsync(Assert.IsType<ExplorerRows>(tree.ItemsSource).Scan.FindEntry(project)!.Value);
+                PumpUntil(() => returnToProject.IsCompleted, TimeSpan.FromSeconds(10));
+                returnToProject.GetAwaiter().GetResult();
                 // A small viewport exercises scrolling with the existing owned
                 // rows, without expanding every later native recheck fixture.
                 tree.Height = 40; window.UpdateLayout();
@@ -790,7 +844,7 @@ public sealed partial class DesktopTests
                 var unrelatedRefresh = window.RecheckFolderAsync(project);
                 PumpUntil(() => unrelatedRefresh.IsCompleted, TimeSpan.FromSeconds(10)); unrelatedRefresh.GetAwaiter().GetResult();
                 Assert.True((bool)typeof(MainWindow).GetField("_selectionIsGroup", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!);
-                Assert.Null(window.DeleteSelectedFolderAsync().GetAwaiter().GetResult());
+                Assert.Null(window.DeleteSelectedEntryAsync().GetAwaiter().GetResult());
                 Assert.Contains("Grouped entries cannot be deleted", ((TextBlock)window.FindName("StatusText")).Text);
                 Assert.True(Directory.Exists(groupedRoot));
 
@@ -803,7 +857,7 @@ public sealed partial class DesktopTests
                 CheckToolCaches(app, artifactRoot);
                 BeginWorkflow("managed worktree lifecycle");
                 CheckWorktreeLifecycle(app, artifactRoot);
-                var recyclePreview = new RecycleFolderWindow(FolderDeletionTarget.FromScan(scan, scan.FindEntry(bin)!.Value));
+                var permanentDeletePreview = new PermanentDeleteWindow(FolderDeletionTarget.FromScan(scan, scan.FindEntry(bin)!.Value));
 #pragma warning disable WPF0001 // Exercise the same Fluent theme through its experimental C# API in this smoke test only.
                 foreach (var mode in new[] { ThemeMode.Light, ThemeMode.Dark })
                 {
@@ -830,12 +884,11 @@ public sealed partial class DesktopTests
                     Render(window, Path.Join(artifactRoot, "artifacts", "ui", $"main-{theme}.png"), 1220, 910);
                     Render(review, Path.Join(artifactRoot, "artifacts", "ui", $"review-{theme}.png"), 860, 700);
                     Render(details, Path.Join(artifactRoot, "artifacts", "ui", $"details-{theme}.png"), 700, 680);
-                    Render(recyclePreview, Path.Join(artifactRoot, "artifacts", "ui", $"recycle-{theme}.png"), 520, 300);
+                    Render(permanentDeletePreview, Path.Join(artifactRoot, "artifacts", "ui", $"permanent-delete-{theme}.png"), 520, 300);
                     Render(onlinePreview, Path.Join(artifactRoot, "artifacts", "ui", $"online-only-{theme}.png"), 590, 550);
                     VerifyUpdatesUi(window, theme);
                 }
 #pragma warning restore WPF0001
-                Render(startup, Path.Join(artifactRoot, "artifacts", "ui", "startup.png"), 570, 305);
                 ((RadioButton)window.FindName("ExploreTab")).IsChecked = true;
                 ((RadioButton)window.FindName("MapViewButton")).IsChecked = true;
                 Render(window, Path.Join(artifactRoot, "artifacts", "ui", "explorer-compact.png"), 1020, 790);
@@ -932,13 +985,18 @@ public sealed partial class DesktopTests
                 Assert.Null(groupedTile.ContextMenu);
                 groupedTile.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 PumpUntil(() => ((Grid)window.FindName("ExplorePanel")).IsEnabled, TimeSpan.FromSeconds(10));
-                var groupedDelete = window.DeleteSelectedFolderAsync();
+                var groupedKey = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(tree), Environment.TickCount, Key.Delete)
+                    { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                tree.RaiseEvent(groupedKey);
+                Assert.True(groupedKey.Handled);
+                Assert.Contains("Grouped entries cannot be deleted", ((TextBlock)window.FindName("StatusText")).Text);
+                var groupedDelete = window.DeleteSelectedEntryAsync(permanent: true);
                 Assert.Null(groupedDelete.GetAwaiter().GetResult());
                 Assert.Contains("Grouped entries cannot be deleted", ((TextBlock)window.FindName("StatusText")).Text);
                 var groupedSort = window.SortTreeAsync(ScanSortColumn.Name);
                 PumpUntil(() => groupedSort.IsCompleted, TimeSpan.FromSeconds(10));
                 groupedSort.GetAwaiter().GetResult();
-                Assert.Null(window.DeleteSelectedFolderAsync().GetAwaiter().GetResult());
+                Assert.Null(window.DeleteSelectedEntryAsync().GetAwaiter().GetResult());
                 Assert.Contains("Grouped entries cannot be deleted", ((TextBlock)window.FindName("StatusText")).Text);
                 SetStage("disabling recycling on a drive-root context menu");
                 RightClick(window, Assert.IsAssignableFrom<ListBoxItem>(tree.ItemContainerGenerator.ContainerFromIndex(0)));
@@ -959,17 +1017,25 @@ public sealed partial class DesktopTests
                 Assert.True(Descendants(tree).OfType<ListBoxItem>().Count() <= 100, "Scrolling realized the whole wide folder.");
                 var finalFile = Assert.IsAssignableFrom<ListBoxItem>(tree.ItemContainerGenerator.ContainerFromIndex(wideRows.Count - 1));
                 RightClick(window, finalFile);
+                PumpUntil(() => tree.ContextMenu.IsOpen, TimeSpan.FromSeconds(2));
                 PumpUntil(() => tree.ContextMenu.Items.Cast<MenuItem>().All(i => !Equals(i.Header, "Checking cloud availability…")), TimeSpan.FromSeconds(3));
-                Assert.False(tree.ContextMenu.IsOpen); // File rows do not expose folder operations.
+                Assert.Equal(Assert.IsType<ExplorerRow>(finalFile.DataContext).Path, Assert.IsType<ExplorerRow>(tree.SelectedItem).Path);
+                Assert.Collection(tree.ContextMenu.Items.Cast<MenuItem>(),
+                    action => { Assert.Equal("Move to Recycle Bin", action.Header); Assert.True(action.IsEnabled); },
+                    action => { Assert.Equal("Delete permanently…", action.Header); Assert.True(action.IsEnabled); },
+                    // Wide-folder rows are synthetic; failed live inspection
+                    // must offer recovery rather than imply no cloud capability.
+                    action => { Assert.Equal("Cloud availability unavailable · Retry", action.Header); Assert.True(action.IsEnabled); });
+                tree.ContextMenu.IsOpen = false;
                 Assert.Equal(8192, new FileInfo(Path.Join(bin, "sample.dll")).Length);
                 window.SetScanTarget(Path.GetPathRoot(fixture.Path)!);
                 Assert.Equal(Visibility.Collapsed, ((Button)window.FindName("OpenLogButton")).Visibility);
                 Assert.Equal(Visibility.Collapsed, ((TextBlock)window.FindName("BackendStatusText")).Visibility);
                 Assert.Empty(tree.ContextMenu.Items.Cast<object>());
-                int dialogsBefore = app.Windows.OfType<RecycleFolderWindow>().Count();
+                int dialogsBefore = app.Windows.OfType<PermanentDeleteWindow>().Count();
                 capturedRecycle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 Assert.True(scanButton.IsEnabled);
-                Assert.Equal(dialogsBefore, app.Windows.OfType<RecycleFolderWindow>().Count()); // An older scan's menu cannot delete a current target.
+                Assert.Equal(dialogsBefore, app.Windows.OfType<PermanentDeleteWindow>().Count()); // An older scan's menu cannot delete a current target.
 
                 BeginWorkflow("Photos");
                 CheckPhotos(window, app, fixture, artifactRoot, SetStage);
@@ -1063,7 +1129,7 @@ public sealed partial class DesktopTests
                 Assert.True(groupedRows.IsExpanded(-1));
                 Assert.Equal(@"G:\Github", Assert.IsType<ExplorerRow>(tree.SelectedItem).Path);
                 Assert.True(Assert.IsType<ExplorerRow>(tree.SelectedItem).Expanded);
-                Assert.Null(window.DeleteSelectedFolderAsync().GetAwaiter().GetResult());
+                Assert.Null(window.DeleteSelectedEntryAsync().GetAwaiter().GetResult());
                 Assert.Contains("Grouped entries cannot be deleted", ((TextBlock)window.FindName("StatusText")).Text);
                 SetStage("keeping the initial sort visible after column changes and basic scanning");
                 CheckVisibleInitialSort(window);
@@ -1107,6 +1173,8 @@ public sealed partial class DesktopTests
                 CheckRecycleLockRecovery(window, artifactRoot);
                 SetStage("confirming selected-drive Recycle Bin cleanup without deleting real bin contents");
                 CheckRecycleBinCleanup(window, app, artifactRoot);
+                BeginWorkflow("Explore file and folder deletion");
+                CheckExploreDeletion(window, app, artifactRoot);
                 SetStage("retaining one helper across app scans and closing it with the window");
                 var helperStart = HelperLayoutSource.CreateAsync(false);
                 PumpUntil(() => helperStart.IsCompleted, TimeSpan.FromSeconds(10));
@@ -1136,9 +1204,11 @@ public sealed partial class DesktopTests
                 CheckCloudDrives(window, app, FindRepository());
                 BeginWorkflow("Agent access sharing and human review");
                 CheckAgentAccess(app);
+                BeginWorkflow("Windows 10 icon fallback");
+                CheckIconFallback(window, artifactRoot);
                 SetStage("closing windows");
                 string extensionLog = Assert.Single(Directory.GetFiles(Path.Join(window.LogDirectory, "Extensions"), "*.jsonl"));
-                startup.Close(); review.Close(); details.Close(); recyclePreview.Close(); window.Close();
+                review.Close(); details.Close(); permanentDeletePreview.Close(); window.Close();
                 PumpUntil(() => !app.Windows.Cast<Window>().Contains(window), TimeSpan.FromSeconds(10));
                 Assert.True(appHelper.Exit.IsCompletedSuccessfully); Assert.False(appHelper.IsAvailable);
                 Directory.CreateDirectory(Path.Join(artifactRoot, "artifacts", "extensions"));

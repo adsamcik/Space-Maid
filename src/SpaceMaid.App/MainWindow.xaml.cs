@@ -18,7 +18,7 @@ public partial class MainWindow : Window
     private string? _snapshotVolumeId;
     private CancellationTokenSource? _work;
     private bool _closing;
-    private bool _startupOffered;
+    private bool _initialized;
     private string? _scanLogPath;
     private readonly Task _classificationReady = Task.Run(FileTypeClassifier.Prepare);
     internal string LogDirectory { get; set; } = AppData.File("Logs");
@@ -37,18 +37,13 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        if (_startupOffered) return;
-        _startupOffered = true;
+        if (_initialized) return;
+        _initialized = true;
         LoadColumnLayout();
         LoadSidebarPreferences();
         LoadBuildCleanupSettings();
         _ = RefreshRecycleBinAsync();
         _ = RefreshDriveChoicesAsync();
-        if (!Elevation.IsAdministrator)
-        {
-            var startup = new StartupWindow { Owner = this };
-            if (startup.ShowDialog() == true) await RequestElevationAsync();
-        }
         if (!_closing) await InitializeExtensionsAsync();
         if (!_closing) InitializeUpdates();
         if (!_closing) InitializeOptimization();
@@ -67,6 +62,7 @@ public partial class MainWindow : Window
 
     private void ClearResults()
     {
+        ClearFullInventoryRescan();
         ClearExplorer();
         ClearPreliminary();
         _detectionElapsed = _presentationElapsed = TimeSpan.Zero;
@@ -94,18 +90,21 @@ public partial class MainWindow : Window
         _foregroundBusy = busy;
         if (busy) { _foregroundWorkVersion++; _recycleRefreshWork?.Cancel(); }
         if (busy && _activeFolderMenu is { } menu) menu.IsOpen = false;
+        if (busy) _deletionRefreshCancellation?.Cancel();
         UpdateExtensionWorkspace();
         _extensions?.SetDiscoveryBusy(busy);
         UpdatePathAvailability(busy);
         UpdateFastScanButton(busy);
         UpdateOptimizationAvailability(busy);
+        ExploreStartTitle.Text = busy && _scanning ? "Scanning…" : "See what takes up space";
+        ExploreStartHint.Visibility = busy && _scanning ? Visibility.Collapsed : Visibility.Visible;
         CancelButton.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         ScanProgressBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         ScanProgressBar.IsIndeterminate = true;
         OpportunityBrowser?.SetBusy(busy);
         UpdateSelection();
         UpdateUpdateButton();
-        if (!busy) { SignalRecycleStateChange(); RefreshDeferredRecycleGroups(); DrainExplorerRecheck(); if (_startupOffered) _ = RefreshRecycleBinAsync(); }
+        if (!busy) { SignalRecycleStateChange(); RefreshDeferredRecycleGroups(); DrainExplorerRecheck(); TryRefreshAfterDeletions(); if (_initialized) _ = RefreshRecycleBinAsync(); }
     }
 
     private void UpdateFastScanButton(bool busy)
@@ -151,7 +150,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (!DiskAccess.Default.DirectoryExists(path)) { StatusText.Text = "This location is no longer available. Rescan to refresh the results."; return; }
+            if (!Operations.Files.DirectoryExists(path)) { StatusText.Text = "This location is no longer available. Rescan to refresh the results."; return; }
             _explorerRecheckPath = Operations.OpenInExplorer(path);
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
@@ -162,6 +161,7 @@ public partial class MainWindow : Window
     private async void Window_Closing(object? sender, CancelEventArgs e)
     {
         if (_closing) { e.Cancel = !_shutdownComplete; return; }
+        if (!ConfirmDeletionShutdown()) { e.Cancel = true; return; }
         var scanHelper = _scanHelper;
         SaveColumnLayout();
         _closing = true; _optimizationTimer?.Stop(); _worktreeLifecycleTimer?.Stop(); _updateTimer?.Stop(); _work?.Cancel(); _browseWork?.Cancel(); _recycleWork?.Cancel(); _scanHelper?.Dispose(); _extensionLifetime.Cancel();
@@ -170,6 +170,8 @@ public partial class MainWindow : Window
         bool workersStopped = true;
         try
         {
+            try { await StopDeletionsAsync(); }
+            catch (Exception error) { workersStopped = false; Debug.WriteLine($"Explore deletion shutdown: {error}"); }
             if (_cleanupWorkspace is not null) await _cleanupWorkspace.StopAsync();
             if (_updates is not null) await _updates.StopAsync();
             if (_duplicateWindow is not null)

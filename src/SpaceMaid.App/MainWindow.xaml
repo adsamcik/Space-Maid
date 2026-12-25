@@ -6,6 +6,9 @@
         WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="14"
         Background="{DynamicResource WindowBackground}" Foreground="{DynamicResource WindowForeground}"
         Loaded="Window_Loaded" Closing="Window_Closing" PreviewKeyDown="Window_PathKeyDown">
+    <Window.Resources>
+        <local:ExplorerDeletionStatus x:Key="ExploreDeletionStatus" />
+    </Window.Resources>
     <Grid Margin="8,16">
         <Grid.ColumnDefinitions><ColumnDefinition x:Name="SidebarColumn" Width="180"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
@@ -21,7 +24,9 @@
                         <MenuItem Header="Find duplicates and preserve storage…" Click="Duplicates_Click"/>
                         <MenuItem Header="Worktrees…" Click="WorktreeLifecycle_Click"/>
                         <MenuItem Header="Tool caches…" Click="ToolCaches_Click"/>
-                        <Separator/><MenuItem Header="Updates…" Click="Updates_Click"/>
+                        <Separator/>
+                        <MenuItem x:Name="ElevateButton" Header="Enable fast scanning" Click="Elevate_Click" ToolTip="Authorize the read-only scanner through Windows. Space Maid stays unelevated." />
+                        <MenuItem Header="Updates…" Click="Updates_Click"/>
                     </ContextMenu></Button.ContextMenu>
                 </Button>
             </StackPanel>
@@ -47,21 +52,21 @@
                         <Border Grid.ColumnSpan="2" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,1,0" CornerRadius="4,0,0,4" IsHitTestVisible="False" />
                         <Button x:Name="DriveRootButton" Click="DriveRoot_Click" Style="{StaticResource PathCrumb}" Padding="10,5,6,5" MinHeight="36">
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xEDA2;" FontFamily="Segoe Fluent Icons" FontSize="16" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                <TextBlock Text="&#xEDA2;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" VerticalAlignment="Center" Margin="0,0,8,0" />
                                 <TextBlock x:Name="DriveRootText" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="180" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="DrivesButton" Grid.Column="1" Click="Drives_Click" Style="{StaticResource PathCrumb}" Padding="8,5" MinWidth="36" MinHeight="36" ToolTip="Change drive (Alt+Down)" AutomationProperties.Name="Change drive" AutomationProperties.HelpText="Choose a drive or a saved cleanup shortcut.">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="DriveSwitchLabel" Text="Change drive" Visibility="Collapsed" Margin="2,0,8,0" VerticalAlignment="Center" />
-                                <TextBlock Text="&#xE70D;" FontFamily="Segoe Fluent Icons" FontSize="10" VerticalAlignment="Center" />
+                                <TextBlock Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <ScrollViewer x:Name="PathScroll" Grid.Column="2" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled" Margin="4,0,0,0">
                             <StackPanel x:Name="Breadcrumbs" Orientation="Horizontal" VerticalAlignment="Center" />
                         </ScrollViewer>
                         <TextBox x:Name="PathEditor" Grid.Column="2" Grid.ColumnSpan="2" Visibility="Collapsed" VerticalContentAlignment="Center" BorderThickness="0" Background="Transparent" KeyDown="PathEditor_KeyDown" LostKeyboardFocus="PathEditor_LostFocus" AutomationProperties.Name="Folder path" AutomationProperties.HelpText="Enter to open or scan a folder. Escape to cancel." />
-                        <Button x:Name="EditPathButton" Grid.Column="3" Content="&#xE70F;" FontFamily="Segoe Fluent Icons" Click="EditPath_Click" Style="{StaticResource PathCrumb}" ToolTip="Edit path (Ctrl+L)" AutomationProperties.Name="Edit folder path" />
+                        <Button x:Name="EditPathButton" Grid.Column="3" Content="&#xE70F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Click="EditPath_Click" Style="{StaticResource PathCrumb}" ToolTip="Edit path (Ctrl+L)" AutomationProperties.Name="Edit folder path" />
                         <Popup x:Name="DrivePopup" Placement="Bottom" PlacementTarget="{Binding ElementName=PathBar}" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
                             <Border x:Name="DrivePickerPanel" Style="{StaticResource Card}" Background="{DynamicResource WindowBackground}" Width="440" Padding="8" Margin="0,5,0,0" PreviewKeyDown="DrivePopup_KeyDown">
                                 <StackPanel>
@@ -75,7 +80,7 @@
                                                         <Button Click="ChooseDrive_Click" IsEnabled="{Binding Ready}" Style="{StaticResource PathCrumb}" HorizontalContentAlignment="Stretch" Padding="12,10" ToolTip="{Binding HistoryTooltip}" AutomationProperties.Name="{Binding Title}" AutomationProperties.HelpText="{Binding Capacity}">
                                                             <Grid>
                                                                 <Grid.ColumnDefinitions><ColumnDefinition Width="26" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                                                <TextBlock Text="&#xEDA2;" FontFamily="Segoe Fluent Icons" FontSize="18" Margin="0,2,0,0" />
+                                                                <TextBlock Text="&#xEDA2;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="18" Margin="0,2,0,0" />
                                                                 <StackPanel Grid.Column="1">
                                                                     <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="15" TextTrimming="CharacterEllipsis" />
                                                                     <TextBlock Text="{Binding Capacity}" Opacity="0.75" Margin="0,4,0,0" FontSize="12" />
@@ -117,7 +122,6 @@
                     </Grid>
                 </Border>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="ElevateButton" Content="Enable fast scanning" Click="Elevate_Click" Margin="0,0,8,0" Padding="12,5" />
                     <Button x:Name="CancelButton" Content="Cancel" Click="Cancel_Click" Margin="0,0,8,0" Visibility="Collapsed" Padding="12,5" />
                     <Button x:Name="ScanButton" Content="Scan" Click="Scan_Click" Style="{DynamicResource AccentButtonStyle}" Padding="18,5" />
                 </StackPanel>
@@ -131,6 +135,7 @@
                             <ProgressBar x:Name="DriveCapacityBar" Minimum="0" Maximum="100" Height="4" MinHeight="0" Margin="0,6,0,0" AutomationProperties.Name="Free space as a share of drive capacity" />
                         </StackPanel>
                         <StackPanel Grid.Column="1" Margin="20,0,0,0" MaxWidth="380">
+                            <StackPanel.Style><Style TargetType="StackPanel"><Style.Triggers><DataTrigger Binding="{Binding Text, ElementName=ScannedSizeText}" Value="—"><Setter Property="Visibility" Value="Hidden" /></DataTrigger></Style.Triggers></Style></StackPanel.Style>
                             <WrapPanel><TextBlock x:Name="ScannedSizeLabel" Text="Scanned" Opacity="0.8" FontSize="12" VerticalAlignment="Center" Margin="0,0,7,0" />
                                 <TextBlock x:Name="ScannedSizeText" Text="—" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" /></WrapPanel>
                             <TextBlock x:Name="ScannedSizeCaption" Text="On disk" Opacity="0.65" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,3,0,0" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}">
@@ -153,6 +158,10 @@
               <ContentControl x:Name="AppsContent" />
               <Border x:Name="AppsPlaceholder" Style="{StaticResource Card}"><TextBlock x:Name="AppsStatusText" Text="Loading Apps…" TextWrapping="Wrap" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24" /></Border>
           </Grid>
+          <StackPanel x:Name="ExploreStart" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24">
+              <TextBlock x:Name="ExploreStartTitle" Text="See what takes up space" FontSize="22" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap" />
+              <TextBlock x:Name="ExploreStartHint" Text="Select a drive or enter a folder path, then select Scan." TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,0" Opacity="0.75" />
+          </StackPanel>
           <Grid x:Name="ExplorePanel" Grid.Row="1" PreviewKeyDown="Explore_KeyDown" SizeChanged="Explorer_SizeChanged">
               <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
               <Grid.ColumnDefinitions><ColumnDefinition x:Name="ListColumn" Width="*" MinWidth="340" /><ColumnDefinition x:Name="DividerColumn" Width="12" /><ColumnDefinition x:Name="MapColumn" Width="1.1*" MinWidth="340" /></Grid.ColumnDefinitions>
@@ -171,7 +180,7 @@
                       <local:ExplorerListView x:Name="SpaceTree" Style="{DynamicResource {x:Type ListView}}" SelectionMode="Extended" Grid.RowSpan="2" Margin="5,4,5,0" BorderThickness="0" Background="Transparent" HorizontalContentAlignment="Stretch" SizeChanged="Tree_SizeChanged"
                                SelectionChanged="Tree_Changed" PreviewKeyDown="Tree_KeyDown" PreviewMouseDown="Tree_MouseDown" MouseDoubleClick="Tree_DoubleClick" ContextMenuOpening="Tree_ContextMenuOpening"
                                VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" ScrollViewer.CanContentScroll="True"
-                               ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="Folder and file tree. Use Ctrl or Shift to select multiple entries. Use Left and Right to collapse and expand folders. Delete reviews selected folders for recycling.">
+                               ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="Folder and file tree. Use Ctrl or Shift to select multiple entries. Use Left and Right to collapse and expand folders. Delete recycles the selected item or reviews a folder batch. Shift+Delete asks before permanent deletion of one item.">
                           <!-- Keep the themed tree readable while a foreground operation disables input. -->
                           <ListView.Template>
                               <ControlTemplate TargetType="ListView">
@@ -186,7 +195,18 @@
                           </ListView.Template>
                           <ListView.ContextMenu><ContextMenu /></ListView.ContextMenu>
                           <ListView.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate></ListView.ItemsPanel>
-                          <ListView.ItemContainerStyle><Style TargetType="ListViewItem" BasedOn="{StaticResource TreeRow}" /></ListView.ItemContainerStyle>
+                          <ListView.ItemContainerStyle>
+                              <Style TargetType="ListViewItem" BasedOn="{StaticResource TreeRow}">
+                                  <Setter Property="AutomationProperties.ItemStatus">
+                                      <Setter.Value>
+                                          <MultiBinding Converter="{StaticResource ExploreDeletionStatus}">
+                                              <Binding />
+                                              <Binding Path="Tag" RelativeSource="{RelativeSource AncestorType=ListView}" />
+                                          </MultiBinding>
+                                      </Setter.Value>
+                                  </Setter>
+                              </Style>
+                          </ListView.ItemContainerStyle>
                           <ListView.View>
                               <GridView x:Name="TreeColumns" ColumnHeaderContainerStyle="{StaticResource TreeColumnHeader}" AllowsColumnReorder="True">
                                   <GridViewColumn x:Name="NameColumn" Width="260">
@@ -194,8 +214,23 @@
                                       <GridViewColumn.CellTemplate><DataTemplate><Grid Margin="{Binding Indent}" MinHeight="34" ClipToBounds="True">
                                           <Grid.ColumnDefinitions><ColumnDefinition Width="40" /><ColumnDefinition Width="21" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                           <Button Content="{Binding Expander}" IsEnabled="{Binding CanExpand}" Click="Expand_Click" Style="{StaticResource FolderExpander}" AutomationProperties.Name="{Binding Name, StringFormat='Expand or collapse {0}'}" />
-                                          <TextBlock Text="{Binding Glyph}" FontFamily="Segoe Fluent Icons" Opacity="0.65" Grid.Column="1" VerticalAlignment="Center" />
-                                          <StackPanel Grid.Column="2" VerticalAlignment="Center"><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" /><TextBlock Text="{Binding Flags}" FontSize="11" Opacity="0.65"><TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><DataTrigger Binding="{Binding Flags}" Value=""><Setter Property="Visibility" Value="Collapsed" /></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock></StackPanel>
+                                          <TextBlock Text="{Binding Glyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Opacity="0.65" Grid.Column="1" VerticalAlignment="Center" />
+                                          <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                              <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis">
+                                                  <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers>
+                                                      <DataTrigger Binding="{Binding IsRemoved}" Value="True"><Setter Property="TextDecorations" Value="Strikethrough" /></DataTrigger>
+                                                  </Style.Triggers></Style></TextBlock.Style>
+                                              </TextBlock>
+                                              <TextBlock FontSize="11" Opacity="0.8" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}">
+                                                  <TextBlock.Text>
+                                                      <MultiBinding Converter="{StaticResource ExploreDeletionStatus}" ConverterParameter="Flags">
+                                                          <Binding />
+                                                          <Binding Path="Tag" RelativeSource="{RelativeSource AncestorType=ListView}" />
+                                                      </MultiBinding>
+                                                  </TextBlock.Text>
+                                                  <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed" /></Trigger></Style.Triggers></Style></TextBlock.Style>
+                                              </TextBlock>
+                                          </StackPanel>
                                       </Grid></DataTemplate></GridViewColumn.CellTemplate>
                                   </GridViewColumn>
                                   <GridViewColumn x:Name="AllocationColumn" Width="96">
@@ -282,6 +317,16 @@
                           <TextBlock x:Name="SelectionActionHint" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,6" Visibility="Collapsed" />
                           <StackPanel x:Name="SelectionDetails">
                           <TextBox x:Name="SelectedEntryPath" Text="{Binding Path, Mode=OneWay}" IsReadOnly="True" TextWrapping="NoWrap" BorderThickness="0" Background="Transparent" FontSize="12" Padding="0" ToolTip="{Binding Path}" AutomationProperties.Name="Selected entry path" />
+                          <TextBlock x:Name="SelectedDeletionStatus" FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0"
+                                     TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite">
+                              <TextBlock.Text>
+                                  <MultiBinding Converter="{StaticResource ExploreDeletionStatus}">
+                                      <Binding />
+                                      <Binding Path="Tag" ElementName="SpaceTree" />
+                                  </MultiBinding>
+                              </TextBlock.Text>
+                              <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed" /></Trigger></Style.Triggers></Style></TextBlock.Style>
+                          </TextBlock>
                           <TextBlock x:Name="EntryTypeText" Text="{Binding TypeDescription}" TextWrapping="Wrap" Opacity="0.7" FontSize="12" Margin="0,4,0,0"><TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><DataTrigger Binding="{Binding TypeDescription}" Value=""><Setter Property="Visibility" Value="Collapsed" /></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock>
                           <WrapPanel Margin="0,4,0,0">
                               <StackPanel Orientation="Horizontal" Margin="0,0,16,0"><TextBlock Text="Size on disk" Opacity="0.65" FontSize="12" Margin="0,0,5,0" /><TextBlock Text="{Binding Allocated}" FontWeight="SemiBold" FontSize="12" /></StackPanel>
@@ -354,10 +399,12 @@
         <StackPanel Grid.Row="2" Grid.Column="1" Margin="0,14,0,0">
             <Grid Height="4"><ProgressBar x:Name="ScanProgressBar" IsIndeterminate="True" Height="3" Visibility="Collapsed" /></Grid>
             <Grid Margin="0,6,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                 <TextBlock x:Name="StatusText" Text="Ready" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxHeight="20" ClipToBounds="True" FontSize="12" Opacity="0.7" Margin="0,0,18,0" ToolTip="Open Details for the full message." AutomationProperties.LiveSetting="Polite" AutomationProperties.HelpText="Open Details for the full message." />
                 <TextBlock x:Name="BackendStatusText" Grid.Column="1" Visibility="Collapsed" TextTrimming="CharacterEllipsis" MaxWidth="260" MaxHeight="20" ClipToBounds="True" VerticalAlignment="Center" FontSize="11" Opacity="0.6" Margin="0,0,14,0" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" AutomationProperties.LiveSetting="Polite" />
-                <ToggleButton x:Name="DiagnosticsToggle" Grid.Column="2" Content="Details" Padding="10,4" MinHeight="28" AutomationProperties.Name="Show full status and diagnostics" />
+                <Button x:Name="DeletionQueueButton" Grid.Column="2" Content="Deletions" Click="DeletionQueue_Click"
+                        Margin="0,0,8,0" Padding="10,4" MinHeight="28" Visibility="Collapsed" />
+                <ToggleButton x:Name="DiagnosticsToggle" Grid.Column="3" Content="Details" Padding="10,4" MinHeight="28" AutomationProperties.Name="Show full status and diagnostics" />
             </Grid>
             <TextBlock x:Name="ExtensionJobText" Visibility="Collapsed" FontSize="12" TextTrimming="CharacterEllipsis" MaxHeight="20" ClipToBounds="True" Margin="0,6,0,0" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" AutomationProperties.LiveSetting="Polite" />
             <DockPanel x:Name="RecycleActivity" Visibility="Collapsed" Margin="0,6,0,0">

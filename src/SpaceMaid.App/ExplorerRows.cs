@@ -7,6 +7,8 @@ using SpaceMaid.Core.Scanning;
 
 namespace SpaceMaid.App;
 
+internal enum EntryRemoval { Recycled, Deleted }
+
 internal sealed record ExplorerRow(ScanSnapshot Scan, ScanEntry Entry, int Depth, bool Expanded, int VisibleIndex = -1)
 {
     internal bool PreferLogicalSize { get; init; }
@@ -14,6 +16,8 @@ internal sealed record ExplorerRow(ScanSnapshot Scan, ScanEntry Entry, int Depth
     private bool IsRecycleBinStorage => Entry.IsDirectory && (Entry.LinkIndex == -1 || RecycleBinService.IsStorageName(Entry.Name))
         && RecycleBinService.RootForFolder(Path) is not null;
     public string Name => IsRecycleBinStorage ? RecycleBinService.StorageName : Entry.Name;
+    public EntryRemoval? Removal { get; init; }
+    public bool IsRemoved => Removal.HasValue;
     public string Path => Scan.EntryPath(Entry.LinkIndex) ?? "Unresolved path";
     public string TypeDescription => Entry.IsDirectory ? "" : FileTypeClassifier.Describe(Name);
     public string Type => Entry.IsDirectory ? "Folder" : FileTypeClassifier.Label(FileTypeClassifier.Classify(Name));
@@ -28,26 +32,33 @@ internal sealed record ExplorerRow(ScanSnapshot Scan, ScanEntry Entry, int Depth
     public string EntryTooltip => TypeDescription.Length > 0 ? $"{Path}\n{FileTypeClassifier.DescribeDetails(Name)}"
         : Unmeasured || IsRecycleBinStorage ? $"{Path}\n{SizeNote}" : Path;
     public Thickness Indent => new(Depth * 14, 0, 0, 0);
-    public bool CanExpand => Entry.IsDirectory && Entry.IsPrimaryName && !Unmeasured;
+    public bool CanExpand => Entry.IsDirectory && Entry.IsPrimaryName && !Unmeasured && !IsRemoved;
     public string Expander => CanExpand ? Expanded ? "⌄" : "›" : "";
     public string Glyph => Entry.IsDirectory ? "\uE8B7" : "\uE8A5";
-    public string Allocated => Unmeasured ? "Not checked" : Scan.HasAllocationData ? SizeText.Format(Entry.AttributedBytes(true)) : "—";
-    public string Logical => Unmeasured ? "Not checked" : SizeText.Format(Entry.LogicalBytes);
-    public string PrimarySize => Unmeasured ? "Not checked" : SizeText.Format(Entry.AttributedBytes(UseAllocation));
+    public string Allocated => IsRemoved ? "—" : Unmeasured ? "Not checked" : Scan.HasAllocationData ? SizeText.Format(Entry.AttributedBytes(true)) : "—";
+    public string Logical => IsRemoved ? "—" : Unmeasured ? "Not checked" : SizeText.Format(Entry.LogicalBytes);
+    public string PrimarySize => IsRemoved ? "—" : Unmeasured ? "Not checked" : SizeText.Format(Entry.AttributedBytes(UseAllocation));
     public string SecondarySize => UseAllocation ? Logical : Allocated;
     public string Share
     {
         get
         {
-            if (Entry.ParentIndex < 0 || Unmeasured) return "—";
+            if (Entry.ParentIndex < 0 || Unmeasured || IsRemoved) return "—";
             var parent = Scan.Entry(Scan.PrimaryLink(Entry.ParentIndex));
             long total = parent.AttributedBytes(UseAllocation);
             return total == 0 ? "—" : $"{100d * Entry.AttributedBytes(UseAllocation) / total:0.#}%";
         }
     }
-    public string Flags => string.Join(" · ", new[] { Entry.IsShared ? "Shared" : null, Unmeasured ? "Not checked" : Entry.IsIncomplete ? "Partial" : null }.OfType<string>());
-    public string Description => $"{Path}, {Allocated} allocated, {Logical} logical. {Flags} {TypeDescription}";
-    public string SizeNote => Unmeasured ? "Folder contents were not checked. Use Recheck this folder to measure its size."
+    public string Flags => Removal switch
+    {
+        EntryRemoval.Recycled => "Recycled",
+        EntryRemoval.Deleted => "Permanently deleted",
+        _ => string.Join(" · ", new[] { Entry.IsShared ? "Shared" : null, Unmeasured ? "Not checked" : Entry.IsIncomplete ? "Partial" : null }.OfType<string>())
+    };
+    public string Description => IsRemoved ? $"{Path}, {SizeNote}" : $"{Path}, {Allocated} allocated, {Logical} logical. {Flags} {TypeDescription}";
+    public string SizeNote => Removal == EntryRemoval.Deleted ? "Permanently deleted."
+        : Removal == EntryRemoval.Recycled ? "Moved to the Recycle Bin."
+        : Unmeasured ? "Folder contents were not checked. Use Recheck this folder to measure its size."
         : IsRecycleBinStorage ? RecycleBinService.StorageDescription + (Entry.IsIncomplete ? " This scan is partial." : "") : Entry.IsShared
         ? $"This object has multiple observed names. Its {SizeText.Format(UseAllocation ? Entry.AllocatedBytes : Entry.LogicalBytes)} "
             + $"{(UseAllocation ? "allocation" : "logical size")} is attributed once, under {Scan.EntryPath(Scan.PrimaryLink(Entry.FileIndex))}."
@@ -61,6 +72,7 @@ internal sealed class ExplorerRows(ScanSnapshot scan) : IList, INotifyCollection
     private readonly record struct Position(int Link, int Depth);
     private readonly List<Position> _visible = [new(-1, 0)];
     private readonly HashSet<int> _expanded = [];
+    private readonly Dictionary<int, EntryRemoval> _removed = [];
     public ScanSnapshot Scan { get; } = scan;
     internal bool PreferLogicalSize { get; init; }
     internal bool UseAllocation => Scan.HasAllocationData && !PreferLogicalSize;
@@ -70,7 +82,7 @@ internal sealed class ExplorerRows(ScanSnapshot scan) : IList, INotifyCollection
     {
         var position = _visible[index];
         return new ExplorerRow(Scan, Scan.Entry(position.Link), position.Depth, _expanded.Contains(position.Link), index)
-        { PreferLogicalSize = PreferLogicalSize };
+        { PreferLogicalSize = PreferLogicalSize, Removal = RemovalFor(position.Link) };
     }
     public int Find(int link) => _visible.FindIndex(position => position.Link == link);
 
@@ -85,12 +97,37 @@ internal sealed class ExplorerRows(ScanSnapshot scan) : IList, INotifyCollection
         return links.Where(found.ContainsKey).Select(link => found[link]).ToArray();
     }
     public bool IsExpanded(int link) => _expanded.Contains(link);
+    public EntryRemoval? RemovalFor(int link) => _removed.TryGetValue(link, out var removal) ? removal : null;
+    public IEnumerable<KeyValuePair<int, EntryRemoval>> RemovedLinks => _removed;
+    public bool IsInRemovedBranch(int link)
+    {
+        if (_removed.Count == 0) return false;
+        if (_removed.ContainsKey(link)) return true;
+        var visited = new HashSet<int>();
+        for (int parent = Scan.Entry(link).ParentIndex; parent >= 0 && visited.Add(parent); parent = Scan.Entry(link).ParentIndex)
+        {
+            link = Scan.PrimaryLink(parent);
+            if (_removed.ContainsKey(link)) return true;
+        }
+        return false;
+    }
+
+    public void MarkRemoved(int link, EntryRemoval removal)
+    {
+        if (_removed.ContainsKey(link)) return;
+        Collapse(link);
+        int index = Find(link);
+        ExplorerRow? previous = index < 0 ? null : Row(index);
+        _removed.Add(link, removal);
+        if (previous is not null)
+            CollectionChanged?.Invoke(this, new(NotifyCollectionChangedAction.Replace, Row(index), previous, index));
+    }
     public string[] ExpandedPaths() => _expanded.Select(Scan.EntryPath).OfType<string>().ToArray();
 
     public void Expand(int link, int[] children)
     {
         int index = Find(link);
-        if (index < 0 || !_expanded.Add(link)) return;
+        if (index < 0 || _removed.ContainsKey(link) || !_expanded.Add(link)) return;
         int depth = _visible[index].Depth + 1;
         _visible.InsertRange(index + 1, children.Select(child => new Position(child, depth)).ToArray());
         Changed();

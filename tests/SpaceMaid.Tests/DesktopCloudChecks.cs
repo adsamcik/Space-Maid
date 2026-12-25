@@ -38,7 +38,7 @@ public sealed partial class DesktopTests
 
         int selectedLink = scan.FindEntry(folder)!.Value;
         Assert.True((bool)typeof(MainWindow).GetMethod("SelectContextEntry", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(window, [scan, selectedLink])!);
+            .Invoke(window, [scan, selectedLink, false])!);
         selector.SelectedIndex = 1;
         PumpUntil(() => tree.ItemsSource is ExplorerRows { UseAllocation: false } && selector.IsEnabled, TimeSpan.FromSeconds(10));
         Assert.Same(scan, ((ExplorerRows)tree.ItemsSource).Scan);
@@ -79,6 +79,10 @@ public sealed partial class DesktopTests
         var entry = Assert.Single(runtime.Entries, entry => entry.Id == "space-maid.cloud");
         Assert.Equal("Loaded", entry.Status); Assert.Null(entry.Error);
         var view = Assert.IsAssignableFrom<UserControl>(entry.View);
+        string settings = Path.Join(window.ExtensionDataRoot!, entry.Id, "folders.json");
+        string savedRoot = Directory.CreateDirectory(Path.Join(fixture.Path, "Saved cloud folder")).FullName;
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        File.WriteAllText(settings, System.Text.Json.JsonSerializer.Serialize(new[] { new { Provider = "OneDrive", Path = savedRoot, Source = "Added" } }));
         Assert.True(window.OpenExtension(entry.Id));
         Task Invoke(string method, params object[] args) => (Task)view.GetType().GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(view, args)!;
         void Finish(Task task) { PumpUntil(() => task.IsCompleted, TimeSpan.FromSeconds(10)); task.GetAwaiter().GetResult(); }
@@ -88,6 +92,9 @@ public sealed partial class DesktopTests
         var cleanup = (Button)view.FindName("CloudCleanupButton");
         var providerSite = (Button)view.FindName("ProviderButton");
         var search = (TextBox)view.FindName("SearchBox");
+        var rootList = (ListBox)view.FindName("RootList");
+        PumpUntil(() => ((Button)view.FindName("FindButton")).IsEnabled && rootList.Items.Cast<object>()
+            .Any(item => (string)item.GetType().GetProperty("Path")!.GetValue(item)! == savedRoot), TimeSpan.FromSeconds(10));
         Assert.Empty(list.Items); Assert.False(free.IsEnabled); Assert.False(measure.IsEnabled);
         Assert.False(cleanup.IsEnabled); Assert.False(providerSite.IsVisible);
         Finish(Invoke("AddRootAsync", "Proton Drive", root));
@@ -200,6 +207,81 @@ public sealed partial class DesktopTests
                 menu.IsOpen = false;
             }
         }
+        // Loading another bounded page retains filtering, selection and old
+        // rows if the folder changes before continuation can be validated.
+        string pagedRoot = Directory.CreateDirectory(Path.Join(fixture.Path, "Paged cloud")).FullName;
+        for (int i = 0; i < 5001; i++) File.WriteAllBytes(Path.Join(pagedRoot, $"file-{i:D4}.bin"), []);
+        Finish(Invoke("AddRootAsync", "OneDrive", pagedRoot));
+        var more = (Button)view.FindName("LoadMoreButton");
+        Assert.Equal(5000, list.Items.Count); Assert.True(more.IsVisible);
+        search.Text = "5000.bin";
+        Assert.Empty(list.Items);
+        Assert.Contains("loaded", ((TextBlock)view.FindName("EmptyText")).Text);
+        search.Text = "file-"; list.SelectedIndex = 23;
+        var selected = list.SelectedItem;
+        Finish(Invoke("LoadMoreAsync"));
+        Assert.Equal("file-", search.Text); Assert.Equal(5001, list.Items.Count);
+        Assert.Same(selected, list.SelectedItem); Assert.False(more.IsVisible);
+        search.Text = "5000.bin"; Assert.Single(list.Items);
+        search.Text = ""; Finish(Invoke("BrowseAsync", pagedRoot));
+        list.SelectedIndex = 23; selected = list.SelectedItem;
+        File.WriteAllText(Path.Join(pagedRoot, "new-file.bin"), "keep");
+        Directory.SetLastWriteTimeUtc(pagedRoot, DateTime.UtcNow.AddSeconds(1));
+        Finish(Invoke("LoadMoreAsync"));
+        Assert.Equal(5000, list.Items.Count); Assert.Same(selected, list.SelectedItem);
+        Assert.False(more.IsVisible); Assert.False(measure.IsEnabled);
+        Assert.Contains("refresh", ((TextBlock)view.FindName("DetailsText")).Text);
+        Finish(Invoke("BrowseAsync", pagedRoot));
+        Finish(Invoke("MeasureAsync"));
+        Assert.Contains("List partial", status.Text);
+        Assert.True(more.IsVisible); Finish(Invoke("LoadMoreAsync"));
+        Assert.Equal(5002, list.Items.Count);
+        Assert.DoesNotContain("List partial", status.Text);
+        search.Text = "new-file.bin";
+        var appended = Assert.Single(list.Items.Cast<object>());
+        Assert.Equal("4 B", appended.GetType().GetProperty("SizeText")!.GetValue(appended));
+        Assert.NotNull(appended.GetType().GetProperty("LocalBytes")!.GetValue(appended));
+        Assert.Equal("Allocated", list.Columns[2].Header);
+        search.Text = "";
+
+        // Explicit discovery retries saved-folder reads, retaining useful
+        // listing/pages and blocking writes while the durable file is unreadable.
+        Assert.StartsWith(Path.GetFullPath(window.ExtensionDataRoot!) + Path.DirectorySeparatorChar, settings, StringComparison.OrdinalIgnoreCase);
+        byte[] savedFolders = File.ReadAllBytes(settings);
+        Finish(Invoke("BrowseAsync", pagedRoot));
+        search.Text = "file-"; list.SelectedIndex = 23;
+        selected = list.SelectedItem;
+        var loadedRows = list.ItemsSource;
+        using (File.Open(settings, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Finish(Invoke("FindAsync"));
+            Assert.Same(loadedRows, list.ItemsSource); Assert.Same(selected, list.SelectedItem);
+            Assert.Equal("file-", search.Text); Assert.True(more.IsVisible);
+            Assert.Contains("Saved folders could not be read", ((TextBlock)view.FindName("DetailsText")).Text);
+            Assert.False(((Button)view.FindName("RemoveButton")).IsEnabled);
+            Finish(Invoke("AddRootAsync", "OneDrive", pagedRoot));
+        }
+        Assert.Equal(savedFolders, File.ReadAllBytes(settings));
+        string damagedFolders = "{ damaged saved folders";
+        File.WriteAllText(settings, damagedFolders);
+        Finish(Invoke("BrowseAsync", pagedRoot));
+        Assert.Equal("file-", search.Text);
+        Assert.Contains("Saved folders could not be read", ((TextBlock)view.FindName("DetailsText")).Text);
+        Finish(Invoke("AddRootAsync", "OneDrive", pagedRoot));
+        Assert.Equal(damagedFolders, File.ReadAllText(settings));
+        File.WriteAllBytes(settings, savedFolders);
+        Finish(Invoke("BrowseAsync", pagedRoot));
+        Assert.Equal("file-", search.Text); Assert.Equal(pagedRoot, ((TextBox)view.FindName("FolderPath")).Text);
+        Assert.NotNull(list.SelectedItem); Assert.True(more.IsVisible);
+        Assert.DoesNotContain("Saved folders could not be read", ((TextBlock)view.FindName("DetailsText")).Text);
+        Assert.True(((Button)view.FindName("RemoveButton")).IsEnabled);
+        Finish(Invoke("FindAsync")); Finish(Invoke("FindAsync"));
+        var roots = ((ListBox)view.FindName("RootList")).Items.Cast<object>().ToArray();
+        Assert.Single(roots, item => (string)item.GetType().GetProperty("Path")!.GetValue(item)! == pagedRoot);
+        Assert.Equal(savedFolders, File.ReadAllBytes(settings));
+        Finish(Invoke("AddRootAsync", "OneDrive", pagedRoot));
+        using (var document = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(settings)))
+            Assert.Single(document.RootElement.EnumerateArray(), item => item.GetProperty("Path").GetString() == pagedRoot);
         Assert.True(window.OpenExtension("space-maid.apps"));
     }
 }

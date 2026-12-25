@@ -1,4 +1,3 @@
-using SpaceMaid.Core.IO;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -32,7 +31,15 @@ public partial class MainWindow
 
     internal async Task RecheckFolderAsync(string path)
     {
-        if (_snapshot is not { } scan || !CanUseFolderMenu(scan)) return;
+        if (_snapshot is not { } scan || !CanOpenEntryMenu(scan)) return;
+        if (RequiresInventoryRescan(scan))
+        {
+            StatusText.Text = !scan.HasAllocationData
+                ? "This inventory has logical sizes only. Choose Rescan inventory to refresh it; folder-only recheck is unavailable."
+                : "Choose Rescan inventory to refresh this inventory; another folder-only recheck cannot resolve it.";
+            OfferFullInventoryRescan(scan);
+            return;
+        }
         using var work = new CancellationTokenSource();
         using var log = StartActionLog("recheck", path);
         _work = work; SetBusy(true);
@@ -42,15 +49,26 @@ public partial class MainWindow
             or DllNotFoundException or EntryPointNotFoundException)
         {
             log.Record("recheck-failed", new { Error = ex.ToString() });
-            if (!_closing) MarkScanStale(ex is OperationCanceledException ? "Recheck cancelled. Results remain out of date." : $"Recheck could not finish: {ex.Message}", [new(path)]);
+            ShowRecheckFailure(scan, path, ex);
         }
         finally { _work = null; if (!_closing) { ShowActionLogError(log); SetBusy(false); } }
     }
 
-    private static string NearestAvailableFolder(ScanSnapshot scan, string path)
+    internal void ShowRecheckFailure(ScanSnapshot scan, string path, Exception error)
+    {
+        if (_closing || !ReferenceEquals(_snapshot, scan)) return;
+        bool fullRescan = ScanRechecker.RequiresFullRescan(error);
+        string message = error is OperationCanceledException ? "Recheck cancelled. Results remain out of date."
+            : $"Recheck could not finish: {error.Message}";
+        if (fullRescan) message += " Choose Rescan inventory; previous results remain available.";
+        MarkScanStale(message, [new(fullRescan ? scan.RootPath : path)]);
+        if (fullRescan) OfferFullInventoryRescan(scan);
+    }
+
+    private string NearestAvailableFolder(ScanSnapshot scan, string path)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
-            if (scan.FindEntry(current) is { } link && scan.Entry(link).IsDirectory && DiskAccess.Default.DirectoryExists(current)) return current;
+            if (scan.FindEntry(current) is { } link && scan.Entry(link).IsDirectory && Operations.Files.DirectoryExists(current)) return current;
         throw new IOException("The scanned location is no longer available. Scan its drive again.");
     }
 
@@ -95,7 +113,7 @@ public partial class MainWindow
             // needs rebuilding if the user changes the view while it is prepared.
             explorer = await PrepareExplorerRefreshAsync(updated, analysis.Kinds,
                 expanded, selected, SelectedTreePaths(), column, descending, _preferLogicalSize,
-                token, _currentPath);
+                token, _currentPath, RetainRemovedRows(updated, requests));
             token.ThrowIfCancellationRequested();
             if (_closing || !ReferenceEquals(_snapshot, scan)) return false;
             if (!_browsing && (!background || !RecycleRefreshBlocked(publishing: true)) && revision == _explorerRevision
@@ -128,7 +146,8 @@ public partial class MainWindow
             updated.IncompleteRecheckScopes, updated.WarningCount, updated.Warnings, updated.AllocatedBytes, updated.LogicalBytes, Opportunities = _rows.Count });
         if (updated.IncompleteRecheckScopes.Count > 0)
         {
-            MarkScanStale("Readable items refreshed. Some locations are unavailable; earlier values kept where available. See scan details.");
+            string result = background ? note + " " : "";
+            MarkScanStale(result + "Readable items refreshed. Some locations are unavailable; earlier values kept where available. See scan details.");
             TreeNote.Text = "Partial refresh · Some locations unavailable";
         }
         else if (_scanStale) MarkScanStale(note + " Other affected locations remain out of date. Recheck them or rescan.");
@@ -136,6 +155,30 @@ public partial class MainWindow
         RestoreTreeViewport(viewport);
         RestoreExplorerFocus(focus);
         return true;
+    }
+
+    private List<(int Link, EntryRemoval Removal)> RetainRemovedRows(ScanSnapshot updated, IReadOnlyList<ScanRecheckRequest> requests)
+    {
+        var retained = new List<(int, EntryRemoval)>();
+        if (_explorer is not { } rows) return retained;
+        foreach (var (oldLink, removal) in rows.RemovedLinks)
+        {
+            string path = rows.Scan.EntryPath(oldLink)!;
+            if (updated.FindEntry(path) is not { } link || updated.EntryPath(link) != path) continue;
+            var previous = rows.Scan.GetMetadata(oldLink);
+            var current = updated.GetMetadata(link);
+            if (previous.NativeIdLow is null || previous.NativeIdLow != current.NativeIdLow || previous.NativeIdHigh != current.NativeIdHigh) continue;
+            // Partial refreshes can keep an earlier name when its parent was
+            // skipped or unreadable. A successful re-read can show a restore.
+            string? parent = Path.GetDirectoryName(path);
+            if (!requests.Any(CoversName) || updated.IncompleteRecheckScopes.Any(CoversName)) retained.Add((link, removal));
+
+            bool CoversName(ScanRecheckRequest scope) => scope.Path.Equals(path, StringComparison.Ordinal)
+                || scope.Path.Equals(parent, StringComparison.Ordinal)
+                || scope.Recursive && path.StartsWith(Path.EndsInDirectorySeparator(scope.Path)
+                    ? scope.Path : scope.Path + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
+        return retained;
     }
 
     private void Window_Activated(object? sender, EventArgs e)
@@ -148,7 +191,7 @@ public partial class MainWindow
     private async void DrainExplorerRecheck()
     {
         if (_openingPath || !_explorerReturnPending) return;
-        if (_explorerRecheckPath is not { } path || _snapshot is not { } scan || !CanUseFolderMenu(scan)) return;
+        if (_explorerRecheckPath is not { } path || _snapshot is not { } scan || !CanOpenEntryMenu(scan)) return;
         _explorerRecheckPath = null; _explorerReturnPending = false;
         await RecheckFolderAsync(path);
     }

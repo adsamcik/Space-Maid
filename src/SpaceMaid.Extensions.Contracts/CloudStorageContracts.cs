@@ -9,7 +9,12 @@ public interface ICloudStorageHost
     ICloudStorageServices? CloudStorage { get; }
 }
 
-public sealed record CloudStorageReviewResult(string Message, bool RequestsAccepted);
+public sealed record CloudStorageReviewResult(string Message, bool RequestsAccepted)
+{
+    public OnlineOnlyResult? Receipt { get; init; }
+    public bool RefreshIncomplete { get; init; }
+    public string Details { get; init; } = "";
+}
 
 public interface ICloudStorageServices
 {
@@ -20,4 +25,10 @@ public interface ICloudStorageServices
 public interface ICloudFolderUsageServices
 {
     Task<CloudFolderUsage> MeasureFolderUsageAsync(string path, CancellationToken token);
+}
+
+// Optional capability: older hosts and extensions retain their existing contract.
+public interface ICloudStoragePagingServices
+{
+    Task<CloudDirectoryListing> ReadDirectoryPageAsync(string path, CloudDirectoryContinuation? continuation, CancellationToken token);
 }

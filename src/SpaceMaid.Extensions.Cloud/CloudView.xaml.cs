@@ -23,13 +23,16 @@ public partial class CloudView : UserControl, IExtensionContextView
     private readonly List<CloudRoot> _saved = [];
     private IReadOnlyList<CloudRoot> _discovered = [];
     private IReadOnlyList<CloudEntryRow> _entries = [];
+    private CloudDirectoryContinuation? _continuation;
+    private bool _coverageIncomplete, _listingStale;
+    private string[] _listingWarnings = [];
     private readonly Dictionary<string, (string? SelectedPath, double Offset)> _positions = new(StringComparer.OrdinalIgnoreCase);
     private SortDescription[] _sorting = [];
     private CancellationTokenSource? _work;
     private Task _pending = Task.CompletedTask;
     private string? _currentPath;
-    private bool _hostBusy, _settingsLoaded, _reviewingCloudSpace;
-    private CloudDirectoryListing? _listing;
+    private bool _hostBusy, _settingsLoaded, _initialFindStarted, _reviewingCloudSpace;
+    private CloudFolderUsage? _pageUsage;
     private string? _settingsError;
     private string SettingsPath => Path.Join(_host.DataDirectory, "folders.json");
     private CloudRoot? Root => RootList.SelectedItem as CloudRoot;
@@ -43,44 +46,103 @@ public partial class CloudView : UserControl, IExtensionContextView
         InitializeComponent();
         MeasureButton.Visibility = CloudCleanupButton.Visibility = _usage is null ? Visibility.Collapsed : Visibility.Visible;
         if (_storage is null) StatusText.Text = "Cloud storage services are unavailable. Update Space Maid to use this extension.";
+        IsVisibleChanged += (_, _) => FindOnFirstVisit();
     }
 
-    public void SetContext(ExtensionViewContext context) { _hostBusy = context.IsBusy; UpdateActions(); }
+    public void SetContext(ExtensionViewContext context)
+    {
+        _hostBusy = context.IsBusy;
+        UpdateActions();
+        FindOnFirstVisit();
+    }
+
+    private void FindOnFirstVisit()
+    {
+        if (_initialFindStarted || !IsVisible || _hostBusy || _storage is null || _lifetime.IsCancellationRequested) return;
+        _initialFindStarted = true;
+        _pending = FindAsync();
+    }
 
     internal async Task FindAsync()
     {
         await RunAsync(async token =>
         {
+            StatusText.Text = "Finding connected folders…";
             var result = await Task.Run(() => CloudDiscovery.Find(token, _host.Files), token);
-            await LoadSavedAsync(token);
+            await ReloadSavedAsync(token);
             _discovered = result.Roots;
             UpdateRoots();
-            StatusText.Text = RootList.Items.Count == 0 ? "No connected folders found. Add a folder from your provider’s desktop app." : $"{RootList.Items.Count:N0} cloud folders · Select one to browse.";
+            StatusText.Text = RootList.Items.Count == 0 ? "No connected folders found. Add a folder from your provider’s desktop app."
+                : _currentPath is null ? $"{RootList.Items.Count:N0} cloud folders · Select one to browse."
+                : $"{RootList.Items.Count:N0} connected folders";
+            DetailsText.Text = string.Join("\n", result.Warnings.Append(_settingsError).Where(w => w is not null));
             if (result.Warnings.Count > 0 || _settingsError is not null)
             {
                 StatusText.Text += " Some folder locations could not be read; see Details or use Add folder.";
-                DetailsText.Text = string.Join("\n", result.Warnings.Append(_settingsError).Where(w => w is not null));
             }
         });
     }
 
-    internal Task BrowseAsync(string path) => RunAsync(async token =>
+    internal Task BrowseAsync(string path) => ReadPageAsync(path, false);
+    internal Task LoadMoreAsync() => _currentPath is { } path ? ReadPageAsync(path, true) : Task.CompletedTask;
+
+    private Task ReadPageAsync(string path, bool append) => RunAsync(async token =>
     {
         if (_storage is null) throw new InvalidOperationException("Update Space Maid to browse cloud folders.");
+        if (!append && _settingsError is not null)
+        {
+            await LoadSavedAsync(token);
+            if (_settingsError is null) UpdateRoots();
+        }
         if (Root is not { } root || !Within(path, root.Path)) throw new IOException("Choose a folder within the selected cloud drive.");
         SavePosition();
-        if (_currentPath is null) { _currentPath = path; FolderPath.Text = path; }
-        var listing = await _storage.ReadDirectoryAsync(path, token);
+        var cursor = append ? _continuation : null;
+        if (append && (cursor is null || _storage is not ICloudStoragePagingServices)) return;
+        if (_currentPath is null) { _currentPath = path; FolderPath.Text = path; _listingStale = _coverageIncomplete = true; }
+        CloudDirectoryListing listing;
+        try
+        {
+            listing = _storage is ICloudStoragePagingServices paging
+                ? await paging.ReadDirectoryPageAsync(path, cursor, token)
+                : await _storage.ReadDirectoryAsync(path, token);
+            if (!listing.Path.Equals(path, StringComparison.OrdinalIgnoreCase)) throw new IOException("The returned folder changed. Refresh to retry.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or Win32Exception)
+        {
+            _continuation = null; _pageUsage = null; _listingStale = _coverageIncomplete = true;
+            ApplyFilter();
+            throw;
+        }
         token.ThrowIfCancellationRequested();
         _currentPath = listing.Path;
         FolderPath.Text = listing.Path;
-        _listing = listing;
-        _reviewingCloudSpace = false;
-        LocalColumn.Header = "Local data";
-        SetRows(listing.Entries.Select(entry => new CloudEntryRow(entry)).ToArray(), listing.Path);
-        StatusText.Text = $"{listing.Entries.Count:N0} items" + (listing.Complete ? "" : " · Partial results; see Details");
-        DetailsText.Text = "Local data shows the Windows Cloud Files residency of each file. Measure folders to see recursive totals and reported disk allocation.\n"
-            + string.Join("\n", listing.Warnings);
+        if (!append)
+        {
+            _reviewingCloudSpace = false;
+            _pageUsage = null;
+            LocalColumn.Header = "Local data";
+        }
+        var usage = _pageUsage;
+        var rows = (append ? _entries : []).Concat(listing.Entries.Select(entry =>
+            new CloudEntryRow(entry, usage is not null, usage?.Entries.GetValueOrDefault(entry.Path))))
+            .DistinctBy(row => row.Entry.Path, StringComparer.Ordinal).ToArray();
+        _continuation = listing.Continuation;
+        _coverageIncomplete = (append && _coverageIncomplete) || !listing.PageComplete
+            || !listing.Complete && listing.Continuation is null;
+        _listingStale = false;
+        _listingWarnings = (append ? _listingWarnings : []).Concat(listing.PageComplete && listing.Continuation is not null ? [] : listing.Warnings)
+            .Distinct().Take(32).ToArray();
+        SetRows(rows, listing.Path, append);
+        if (usage is not null)
+        {
+            ShowMeasurement(usage);
+            return;
+        }
+        StatusText.Text = $"{_entries.Count:N0} items loaded" + (_continuation is null ? "" : " · More items available; load more to search them")
+            + (_coverageIncomplete ? " · Some metadata unavailable; see Details" : "")
+            + (_settingsError is null ? "" : " · Saved folders unavailable; see Details");
+        DetailsText.Text = "Local data shows each file’s residency in Windows. Measure folders for recursive totals and reported disk allocation. File size is not cloud quota usage.\n"
+            + string.Join("\n", _listingWarnings.Append(_settingsError).Where(w => w is not null));
         UpdateActions();
     });
 
@@ -88,33 +150,42 @@ public partial class CloudView : UserControl, IExtensionContextView
 
     private Task MeasureFolderAsync(bool reviewCloudSpace) => RunAsync(async token =>
     {
-        if (_usage is null || _listing is not { } listing || Root is not { } root || !Within(listing.Path, root.Path)) return;
-        string path = listing.Path;
+        if (_usage is null || _listingStale || _currentPath is not { } path || Root is not { } root || !Within(path, root.Path)) return;
         SavePosition();
         StatusText.Text = "Measuring folder sizes…";
         var usage = await _usage.MeasureFolderUsageAsync(path, token);
         token.ThrowIfCancellationRequested();
         _reviewingCloudSpace = reviewCloudSpace;
         LocalColumn.Header = "Allocated";
-        SetRows(listing.Entries.Select(entry => new CloudEntryRow(entry, true, usage.Entries.GetValueOrDefault(entry.Path))).ToArray(), path);
-        var total = usage.Total;
-        bool itemsChanged = listing.Complete && total.Complete && (usage.Entries.Count != listing.Entries.Count
-            || listing.Entries.Any(entry => !usage.Entries.ContainsKey(entry.Path)));
-        StatusText.Text = (reviewCloudSpace ? "Cloud cleanup review · " : "") + $"{CloudEntryRow.Format(total.LogicalBytes, total.Complete)} total size · "
-            + (total.AllocatedBytes is { } bytes ? $"{CloudEntryRow.Format(bytes, total.Complete)} allocated" : "Allocation unavailable")
-            + (total.Complete ? "" : " · Partial measurement")
-            + (!listing.Complete ? " · List partial" : itemsChanged ? " · Refresh to see current items" : "");
-        DetailsText.Text = "Size includes online-only files visible to Windows. Allocation is reported by the filesystem and excludes provider caches. "
-            + "Providers can fetch folder listings during measurement. Use the provider’s app for account-wide usage.\n"
-            + (!listing.Complete ? "The total can include items beyond the displayed list.\n" : "")
-            + string.Join("\n", usage.Warnings.Concat(listing.Warnings).Distinct());
+        SetRows(_entries.Select(row => new CloudEntryRow(row.Entry, true, usage.Entries.GetValueOrDefault(row.Entry.Path))).ToArray(), path, false);
+        ShowMeasurement(usage);
     }, "Measurement cancelled.");
 
-    private void SetRows(IReadOnlyList<CloudEntryRow> rows, string path)
+    private void ShowMeasurement(CloudFolderUsage usage)
     {
+        // Keep measurements for later pages only while this listing can be continued.
+        _pageUsage = _continuation is null ? null : usage;
+        bool partial = _coverageIncomplete || _continuation is not null;
+        var total = usage.Total;
+        bool itemsChanged = !partial && total.Complete && (usage.Entries.Count != _entries.Count
+            || _entries.Any(row => !usage.Entries.ContainsKey(row.Entry.Path)));
+        StatusText.Text = (_reviewingCloudSpace ? "Cloud cleanup review · " : "") + $"{CloudEntryRow.Format(total.LogicalBytes, total.Complete)} total size · "
+            + (total.AllocatedBytes is { } bytes ? $"{CloudEntryRow.Format(bytes, total.Complete)} allocated" : "Allocation unavailable")
+            + (total.Complete ? "" : " · Partial measurement")
+            + (partial ? " · List partial" : itemsChanged ? " · Refresh to see current items" : "");
+        DetailsText.Text = "Size includes online-only files visible to Windows. Allocation is reported by the filesystem and excludes provider caches. "
+            + "Providers can fetch folder listings during measurement. Use the provider’s app for account-wide usage.\n"
+            + (partial ? "The total can include items beyond the displayed list.\n" : "")
+            + string.Join("\n", usage.Warnings.Concat(_listingWarnings).Append(_settingsError).Where(w => w is not null).Distinct());
+    }
+
+    private void SetRows(IReadOnlyList<CloudEntryRow> rows, string path, bool append)
+    {
+        double? scrollOffset = append ? FindScrollViewer(FileList)?.VerticalOffset : null;
         _entries = rows;
         var view = CollectionViewSource.GetDefaultView(_entries);
-        SortDescription[] sorting = _reviewingCloudSpace
+        SortDescription[] sorting = append && FileList.ItemsSource is ICollectionView current ? current.SortDescriptions.ToArray()
+            : _reviewingCloudSpace
             ? [new(nameof(CloudEntryRow.LogicalBytes), ListSortDirection.Descending)] : _sorting;
         FileList.ItemsSource = view;
         // DataGrid can clear the sort descriptions when its source changes.
@@ -124,9 +195,9 @@ public partial class CloudView : UserControl, IExtensionContextView
         ApplyFilter();
         if (_positions.TryGetValue(path, out var position))
         {
-            FileList.SelectedItem = _entries.FirstOrDefault(row => row.Entry.Path.Equals(position.SelectedPath, StringComparison.OrdinalIgnoreCase));
+            FileList.SelectedItem = _entries.FirstOrDefault(row => row.Entry.Path.Equals(position.SelectedPath, StringComparison.Ordinal));
             FileList.UpdateLayout();
-            FindScrollViewer(FileList)?.ScrollToVerticalOffset(_reviewingCloudSpace ? 0 : position.Offset);
+            FindScrollViewer(FileList)?.ScrollToVerticalOffset(scrollOffset ?? (_reviewingCloudSpace ? 0 : position.Offset));
         }
     }
 
@@ -149,21 +220,33 @@ public partial class CloudView : UserControl, IExtensionContextView
         if (added && Root is { } root) await BrowseAsync(root.Path);
     }
 
-    private async Task LoadSavedAsync(CancellationToken token)
+    private Task LoadSavedAsync(CancellationToken token)
+        => _settingsLoaded ? Task.CompletedTask : ReloadSavedAsync(token);
+
+    private async Task ReloadSavedAsync(CancellationToken token)
     {
-        if (_settingsLoaded) return;
         try
         {
-            var roots = await Task.Run(() => _host.Files.FileExists(SettingsPath)
-                ? JsonSerializer.Deserialize<CloudRoot[]>(CloudDiscovery.ReadSmallFile(SettingsPath, _host.Files)) ?? throw new JsonException("Invalid saved folders.") : [], token);
+            var roots = await Task.Run(() =>
+            {
+                try { return JsonSerializer.Deserialize<CloudRoot[]>(CloudDiscovery.ReadSmallFile(SettingsPath, _host.Files)) ?? throw new JsonException("Invalid saved folders."); }
+                catch (FileNotFoundException) { return Array.Empty<CloudRoot>(); }
+            }, token);
             if (roots.Length > 64 || roots.Any(root => root is null || root.Path is null || !CloudDiscovery.Providers.Contains(root.Provider)))
                 throw new JsonException("Invalid saved folders.");
             foreach (var root in roots) _ = CloudDiscovery.Normalize(root.Path);
-            _saved.AddRange(CloudDiscovery.Merge(roots));
+            var saved = CloudDiscovery.Merge(roots);
+            token.ThrowIfCancellationRequested();
+            // Publish only a completely validated document. A failed explicit
+            // reload must preserve previously useful shortcuts and listing.
+            _saved.Clear(); _saved.AddRange(saved);
+            _settingsLoaded = true; _settingsError = null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
-        { _settingsError = "Saved folders could not be read. Restore folders.json in the extension’s data folder before changing saved folders."; }
-        _settingsLoaded = true;
+        {
+            _settingsLoaded = false;
+            _settingsError = "Saved folders could not be read. Restore access or repair folders.json, then select Refresh drives. Earlier shortcuts are retained.";
+        }
     }
 
     private Task SaveAsync(IReadOnlyList<CloudRoot> roots, CancellationToken token) => Task.Run(() =>
@@ -183,7 +266,7 @@ public partial class CloudView : UserControl, IExtensionContextView
         RootList.SelectedItem = RootList.Items.Cast<CloudRoot>().FirstOrDefault(root => root.Path.Equals(previous, StringComparison.OrdinalIgnoreCase));
         // No content enumeration until the user selects a folder or refreshes it.
         if (Root is null || _currentPath is { } current && !Within(current, Root.Path))
-        { _currentPath = null; FolderPath.Text = ""; _listing = null; _reviewingCloudSpace = false; _entries = []; FileList.ItemsSource = null; ApplyFilter(); }
+        { _currentPath = null; FolderPath.Text = ""; ClearListing(); ApplyFilter(); }
     }
 
     private void SavePosition()
@@ -203,7 +286,7 @@ public partial class CloudView : UserControl, IExtensionContextView
         return null;
     }
 
-    private async Task RunAsync(Func<CancellationToken, Task> action, string cancelled = "Cancelled. Accepted online-only requests may still be processing.")
+    private async Task RunAsync(Func<CancellationToken, Task> action, string cancelled = "Cancelled. Previously loaded items retained. Accepted online-only requests may still be processing.")
     {
         if (_work is not null || _lifetime.IsCancellationRequested) return;
         using var work = CancellationTokenSource.CreateLinkedTokenSource(_lifetime);
@@ -221,13 +304,15 @@ public partial class CloudView : UserControl, IExtensionContextView
 
     internal Task FreeSelectedAsync() => RunAsync(async token =>
     {
-        if (_storage is null || Selected is not { Entry.CanRequestOnlineOnly: true } row) return;
+        if (_storage is null || _listingStale || Selected is not { Entry.CanRequestOnlineOnly: true } row) return;
         var result = await _storage.ReviewOnlineOnlyAsync(row.Entry.Path, token);
         StatusText.Text = result.Message;
+        DetailsText.Text = result.Details;
         if (result.RequestsAccepted)
         {
             // Provider processing is asynchronous; old residency is no longer current.
-            _listing = null; _reviewingCloudSpace = false; _entries = []; FileList.ItemsSource = null; ApplyFilter();
+            SavePosition();
+            ClearListing(); _coverageIncomplete = _listingStale = true; ApplyFilter();
             EmptyText.Text = "Refresh to check the provider’s current local storage.";
         }
     });
@@ -240,10 +325,13 @@ public partial class CloudView : UserControl, IExtensionContextView
         FileList.IsEnabled = idle;
         CancelButton.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
         RefreshButton.IsEnabled = idle && _currentPath is not null && _storage is not null;
-        MeasureButton.IsEnabled = CloudCleanupButton.IsEnabled = idle && _listing is not null && _usage is not null;
+        MeasureButton.IsEnabled = CloudCleanupButton.IsEnabled = idle && !_listingStale && _currentPath is not null && _usage is not null;
         ProviderButton.Visibility = _reviewingCloudSpace ? Visibility.Visible : Visibility.Collapsed;
         ProviderButton.IsEnabled = idle && _reviewingCloudSpace && Root is not null;
         ProviderButton.Content = Root is { } providerRoot ? $"Open {providerRoot.Provider}" : "Open provider website";
+
+        LoadMoreButton.Visibility = _continuation is null ? Visibility.Collapsed : Visibility.Visible;
+        LoadMoreButton.IsEnabled = idle && !_listingStale && _continuation is not null && _storage is ICloudStoragePagingServices;
         UpButton.IsEnabled = idle && Root is { } root && _currentPath is { } current && !current.Equals(root.Path, StringComparison.OrdinalIgnoreCase);
         string? target = Selected?.Entry.Path ?? _currentPath;
         SelectedPath.Text = target ?? "";
@@ -252,14 +340,14 @@ public partial class CloudView : UserControl, IExtensionContextView
         ExploreButton.IsEnabled = idle && !_hostBusy && target is not null && (_host as IExtensionNavigationHost)?.Navigation is not null;
         ExploreButton.Content = _reviewingCloudSpace && (_host as IExtensionNavigationHost)?.Navigation is IExtensionSizeNavigation
             ? "Explore logical size" : "Explore in Space Maid";
-        FreeButton.IsEnabled = idle && !_hostBusy && _storage is not null && Selected is { Entry.CanRequestOnlineOnly: true };
+        FreeButton.IsEnabled = idle && !_hostBusy && !_listingStale && _storage is not null && Selected is { Entry.CanRequestOnlineOnly: true };
         ActionHint.Text = _reviewingCloudSpace
             ? "Sizes cover the sync folder. Check your account and quota in the provider’s website. Deletions there can sync to other devices."
             : Selected is { Entry.CanRequestOnlineOnly: false }
             ? "Use the provider’s controls in Explorer for this item. Deleting synced files can also delete their cloud copies."
             : "Free local space keeps cloud copies. Downloading again needs internet.";
         RemoveButton.Visibility = Root is { } selectedRoot && _saved.Any(r => r.Path.Equals(selectedRoot.Path, StringComparison.OrdinalIgnoreCase)) ? Visibility.Visible : Visibility.Collapsed;
-        RemoveButton.IsEnabled = idle;
+        RemoveButton.IsEnabled = idle && _settingsError is null;
     }
 
     private void ApplyFilter()
@@ -268,7 +356,19 @@ public partial class CloudView : UserControl, IExtensionContextView
         string query = SearchBox.Text.Trim();
         if (FileList.ItemsSource is ICollectionView view) view.Filter = value => value is CloudEntryRow row && row.Name.Contains(query, StringComparison.OrdinalIgnoreCase);
         EmptyText.Visibility = FileList.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        EmptyText.Text = _currentPath is null ? "OneDrive · Google Drive · Dropbox · Proton Drive" : _entries.Count == 0 ? "This folder is empty." : "No matching items.";
+        SearchBox.ToolTip = _continuation is not null ? "Filter loaded items. Load more to search the remaining names." : "Filter names in the loaded folder";
+        EmptyText.Text = _currentPath is null ? "OneDrive · Google Drive · Dropbox · Proton Drive"
+            : _listingStale ? _entries.Count == 0 ? "Contents not checked. Refresh this folder to continue." : "Earlier items kept. Refresh this folder before continuing."
+            : _continuation is not null ? "No matching loaded items. Load more to search the remaining names."
+            : _coverageIncomplete ? "No matching readable items. Some contents are unavailable; refresh to retry."
+            : _entries.Count == 0 ? "This folder is empty." : "No matching items.";
+    }
+
+    private void ClearListing()
+    {
+        _entries = []; _continuation = null; _listingWarnings = [];
+        _pageUsage = null; _reviewingCloudSpace = false; LocalColumn.Header = "Local data";
+        _coverageIncomplete = _listingStale = false; FileList.ItemsSource = null;
     }
 
     internal static bool Within(string path, string root)
@@ -282,7 +382,7 @@ public partial class CloudView : UserControl, IExtensionContextView
     {
         if (_work is not null) return;
         SavePosition();
-        _currentPath = null; FolderPath.Text = ""; _listing = null; _reviewingCloudSpace = false; _entries = []; FileList.ItemsSource = null; ApplyFilter(); UpdateActions();
+        _currentPath = null; FolderPath.Text = ""; ClearListing(); ApplyFilter(); UpdateActions();
         if (Root is { } root) await (_pending = BrowseAsync(root.Path));
     }
     private void Add_Click(object sender, RoutedEventArgs e) { AddButton.ContextMenu.PlacementTarget = AddButton; AddButton.ContextMenu.IsOpen = true; }
@@ -293,7 +393,9 @@ public partial class CloudView : UserControl, IExtensionContextView
     }
     private async void Remove_Click(object sender, RoutedEventArgs e) => await (_pending = RunAsync(async token =>
     {
-        if (Root is not { } root || _settingsError is not null) return;
+        await LoadSavedAsync(token);
+        if (_settingsError is not null) throw new IOException(_settingsError);
+        if (Root is not { } root) return;
         var kept = _saved.Where(r => !r.Path.Equals(root.Path, StringComparison.OrdinalIgnoreCase)).ToArray();
         await SaveAsync(kept, token); _saved.Clear(); _saved.AddRange(kept); UpdateRoots();
         StatusText.Text = "Saved shortcut removed. Files and sync settings stay.";
@@ -325,6 +427,8 @@ public partial class CloudView : UserControl, IExtensionContextView
             _host.Log("cloud-website-open-failed", new { root.Provider, Error = error.Message });
         }
     }
+
+    private async void LoadMore_Click(object sender, RoutedEventArgs e) => await (_pending = LoadMoreAsync());
     private async void Up_Click(object sender, RoutedEventArgs e) { if (_currentPath is { } path && Path.GetDirectoryName(path) is { } parent) await (_pending = BrowseAsync(parent)); }
     private void Search_Changed(object sender, TextChangedEventArgs e) => ApplyFilter();
     private void File_Changed(object sender, SelectionChangedEventArgs e) => UpdateActions();

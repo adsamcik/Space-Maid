@@ -32,20 +32,20 @@ public partial class MainWindow
         var item = ItemsControl.ContainerFromElement(SpaceTree, e.OriginalSource as DependencyObject) as ListBoxItem;
         var row = item?.DataContext as ExplorerRow;
         // Apps / Shift+F10 can originate on the list itself. A mouse click on
-        // empty space must never inherit an unrelated selected folder.
+        // empty space must never inherit an unrelated selected entry.
         if (row is null && e.CursorLeft < 0)
         {
             row = SpaceTree.SelectedItem as ExplorerRow;
             item = SpaceTree.ItemContainerGenerator.ContainerFromIndex(SpaceTree.SelectedIndex) as ListBoxItem;
         }
-        if (row is null || !PrepareFolderMenu(SpaceTree.ContextMenu, row.Scan, row.Entry.LinkIndex, treeMenu: true))
+        if (row is null || !PrepareEntryMenu(SpaceTree.ContextMenu, row.Scan, row.Entry.LinkIndex, treeMenu: true))
         { e.Handled = true; return; }
         ContextMenuService.SetPlacementTarget(SpaceTree, item ?? (UIElement)SpaceTree);
     }
 
-    private bool PrepareFolderMenu(ContextMenu menu, ScanSnapshot scan, int link, bool treeMenu = false)
+    private bool PrepareEntryMenu(ContextMenu menu, ScanSnapshot scan, int link, bool treeMenu = false)
     {
-        if (!CanUseFolderMenu(scan)) return false;
+        if (!CanUseEntryMenu(scan, link)) return false;
         var entry = scan.Entry(link);
         string? path = scan.EntryPath(link);
         if (path is null || link < -1) return false;
@@ -59,42 +59,60 @@ public partial class MainWindow
             var open = new MenuItem { Header = "Open in File Explorer" };
             open.Click += (_, _) =>
             {
-                if (CanUseFolderMenu(scan)) OpenFolderInExplorer(path);
+                if (CanUseEntryMenu(scan, link)) OpenFolderInExplorer(path);
             };
             menu.Items.Add(open);
         }
-        if (entry.IsDirectory || batch)
+        int[] targets = batch ? RecycleLinksInTreeOrder(selection) : [];
+        string? recycleRoot = !batch && entry.IsDirectory ? RecycleBinService.RootForFolder(path) : null;
+        string? blocked = batch ? selection.Any(row => row.Entry.IsDirectory) ? null : "Select folders to recycle."
+            : recycleRoot is not null ? null : DeletionTarget.ExploreSelectionBlockReason(scan, link);
+        var recycle = new MenuItem
         {
-            int[] targets = batch ? RecycleLinksInTreeOrder(selection) : [link];
-            string? recycleRoot = !batch ? RecycleBinService.RootForFolder(path) : null;
-            string? blocked = batch ? _recycleCheck is not null ? "Finish the current recycle confirmation first."
-                : selection.Any(row => row.Entry.IsDirectory) ? null : "Select folders to recycle."
-                : recycleRoot is not null ? null : RecycleBlockReason(scan, link);
-            var recycle = new MenuItem
+            Header = batch ? "Move selected folders to Recycle Bin…" : recycleRoot is null ? "Move to Recycle Bin" : "Empty Recycle Bin…", IsEnabled = blocked is null,
+            InputGestureText = recycleRoot is null ? "Delete" : "",
+            ToolTip = recycleRoot is null ? blocked : $"Review Windows-listed items and leftovers on {recycleRoot}"
+        };
+        ToolTipService.SetShowOnDisabled(recycle, true);
+        recycle.Click += async (_, _) =>
+        {
+            if (!CanUseEntryMenu(scan, link)) return;
+            if (recycleRoot is not null) await EmptyRecycleBinAsync(recycleRoot);
+            else if (batch || entry.IsDirectory) await DeleteFoldersAsync(scan, batch ? targets : [link]);
+            else _ = DeleteEntryAsync(scan, link);
+        };
+        menu.Items.Add(recycle);
+        if (!batch && recycleRoot is null)
+        {
+            var delete = new MenuItem
             {
-                Header = batch ? "Move selected folders to Recycle Bin…" : recycleRoot is null ? "Move to Recycle Bin" : "Empty Recycle Bin…",
-                IsEnabled = blocked is null,
-                ToolTip = recycleRoot is null ? blocked : $"Clean up Windows-listed items and check for leftovers on {recycleRoot}"
+                Header = "Delete permanently…", InputGestureText = "Shift+Delete",
+                IsEnabled = blocked is null, ToolTip = blocked
             };
-            ToolTipService.SetShowOnDisabled(recycle, true);
-            recycle.Click += async (_, _) =>
-            {
-                if (!CanUseFolderMenu(scan)) return;
-                if (recycleRoot is not null) await EmptyRecycleBinAsync(recycleRoot);
-                else await DeleteFoldersAsync(scan, targets);
-            };
-            menu.Items.Add(recycle);
+            ToolTipService.SetShowOnDisabled(delete, true);
+            delete.Click += (_, _) => _ = DeleteEntryAsync(scan, link, permanent: true);
+            menu.Items.Add(delete);
         }
         if (entry.IsDirectory)
         {
-            var recheck = new MenuItem { Header = "Recheck this folder" };
-            recheck.Click += async (_, _) => { if (CanUseFolderMenu(scan)) await RecheckFolderAsync(path); };
+            var recheck = new MenuItem
+            {
+                Header = RequiresInventoryRescan(scan) ? "Rescan inventory…" : "Recheck this folder",
+                ToolTip = RequiresInventoryRescan(scan)
+                    ? "Refresh the scanned inventory. This inventory cannot safely accept a folder-only recheck." : null
+            };
+            recheck.Click += async (_, _) =>
+            {
+                if (!CanUseEntryMenu(scan, link)) return;
+                if (RequiresInventoryRescan(scan)) await NavigatePathAsync(scan.RootPath, forceScan: true);
+                else await RecheckFolderAsync(path);
+            };
             menu.Items.Add(recheck);
             if (entry.Name.Equals("$Recycle.Bin", StringComparison.OrdinalIgnoreCase)
                 && RecycleBinService.RootForFolder(path) is { } leftoverRoot)
             {
                 var leftovers = new MenuItem { Header = "Review Recycle Bin leftovers…" };
-                leftovers.Click += async (_, _) => { if (CanUseFolderMenu(scan)) await ReviewRecycleLeftoversAsync(leftoverRoot); };
+                leftovers.Click += async (_, _) => { if (CanOpenEntryMenu(scan)) await ReviewRecycleLeftoversAsync(leftoverRoot); };
                 menu.Items.Add(leftovers);
             }
         }
@@ -110,9 +128,23 @@ public partial class MainWindow
 
     private async Task AddCloudMenuAsync(ContextMenu menu, MenuItem checking, object marker, ScanSnapshot scan, int link, string path)
     {
-        var state = await Operations.InspectCloudAsync(path);
-        if (!CanUseFolderMenu(scan) || !ReferenceEquals(menu.Tag, marker)) return;
+        var inspection = await Operations.InspectCloudDetailedAsync(path);
+        if (!CanUseEntryMenu(scan, link) || !ReferenceEquals(menu.Tag, marker)) return;
         menu.Items.Remove(checking);
+        if (inspection.Status == CloudInspectionStatus.Unavailable)
+        {
+            var retry = new MenuItem { Header = "Cloud availability unavailable · Retry", ToolTip = inspection.Error, StaysOpenOnClick = true };
+            retry.Click += async (_, _) =>
+            {
+                if (!CanUseEntryMenu(scan, link) || !ReferenceEquals(menu.Tag, marker)) return;
+                menu.Items.Remove(retry);
+                menu.Items.Add(checking);
+                await AddCloudMenuAsync(menu, checking, marker, scan, link, path);
+            };
+            menu.Items.Add(retry);
+            return;
+        }
+        var state = inspection.State;
         if (state is not null)
         {
             bool enabled = state.IsDirectory || state.CanRequestOnlineOnly;
@@ -120,21 +152,24 @@ public partial class MainWindow
                 ToolTip = enabled ? $"Managed by {state.Provider}"
                     : state.LocalBytes == 0 ? "This file is already online-only." : "This file is unsynced or excluded by the provider." };
             ToolTipService.SetShowOnDisabled(online, true);
-            online.Click += async (_, _) => { if (CanUseFolderMenu(scan)) await MakeOnlineOnlyAsync(scan, link); };
+            online.Click += async (_, _) => { if (CanUseEntryMenu(scan, link)) await MakeOnlineOnlyAsync(scan, link); };
             menu.Items.Add(online);
         }
         if (menu.Items.Count == 0) menu.IsOpen = false;
     }
 
-    private bool CanUseFolderMenu(ScanSnapshot scan) => !_closing && !_foregroundBusy && _work is null && !_browsing
+    private bool CanOpenEntryMenu(ScanSnapshot scan) => !_closing && !_foregroundBusy && _work is null && !_browsing
         && ReferenceEquals(_snapshot, scan);
+
+    private bool CanUseEntryMenu(ScanSnapshot scan, int link) => link >= -1 && CanOpenEntryMenu(scan)
+        && _explorer?.IsInRemovedBranch(link) != true;
 
     private bool SelectContextEntry(ScanSnapshot scan, int link, bool preserveSelection = false)
     {
         // Context selection does not drill into the folder or replace the
         // map button while its menu is opening. Details and Delete still
         // reflect the clicked entry; menu actions capture their own target.
-        if (_explorer is null) return false;
+        if (_explorer is null || _explorer.IsInRemovedBranch(link)) return false;
         if (_explorer.Find(link) < 0)
         {
             // A displayed map folder can have collapsed tree ancestors. Their

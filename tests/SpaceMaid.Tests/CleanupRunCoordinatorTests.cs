@@ -12,6 +12,39 @@ namespace SpaceMaid.Tests;
 public sealed class CleanupRunCoordinatorTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnreadableReceiptsKeepUnknownScopesAndPermitOnlyProvenUnrelatedCleanup(bool damagedManifest)
+    {
+        using var fixture = new TestDirectory(); var first = CleanupRulePlanTests.Project(fixture.Path, "first", 60);
+        var second = CleanupRulePlanTests.Project(fixture.Path, "second", 60);
+        var operations = new FileOperations(); string state = Path.Join(fixture.Path, "state");
+        var store = new CleanupRunStore(operations.Files, state);
+        var coordinator = new CleanupRunCoordinator(operations, store, DeveloperOpportunityFixture.Find);
+        var scan = await new VolumeScanner().ScanAsync(fixture.Path, preferFast: false);
+        var definition = CleanupRunStoreTests.Definition(fixture.Path);
+        var earlier = await coordinator.PrepareAsync(definition with { ScopePaths = [first.Output] }, scan,
+            DeveloperOpportunityFixture.Find(scan), default);
+        store.SaveRun(earlier.Record with { State = CleanupRunState.Running });
+        var target = Assert.Single(earlier.Record.Targets).Location;
+        store.AppendReceipt(earlier.Record.Id, new(target.Path, target.ProviderId, target.RuleId,
+            CleanupOutcome.Uncertain, "Mutation started", true, DateTimeOffset.UtcNow));
+        string path = Path.Join(state, "Runs", earlier.Record.Id.ToString("N") + (damagedManifest ? ".json" : ".journal"));
+        const string damaged = "{damaged record\n{}\n";
+        File.WriteAllText(path, damaged);
+        // Keep the cached index intact: live receipt validation must notice and
+        // isolate the newly damaged journal during this very preparation.
+        var next = await coordinator.PrepareAsync(definition with { Id = Guid.NewGuid() }, scan,
+            DeveloperOpportunityFixture.Find(scan), default);
+        Assert.Contains(next.Plan.BlockedLocations, item => item.Opportunity.Path == first.Output && item.Reason.Contains("unreadable earlier receipt"));
+        if (damagedManifest) Assert.Empty(next.Plan.Targets);
+        else Assert.Equal(second.Output, Assert.Single(next.Plan.Targets).Path);
+        Assert.Equal(damaged, File.ReadAllText(path));
+        Assert.Equal("generated output", File.ReadAllText(first.File));
+        Assert.Equal("generated output", File.ReadAllText(second.File));
+    }
+
+    [Theory]
     [InlineData("edit")]
     [InlineData("delete")]
     [InlineData("pause")]
@@ -73,6 +106,7 @@ public sealed class CleanupRunCoordinatorTests
             scan, DeveloperOpportunityFixture.Find(scan), default);
         store.SaveRun(prepared.Record);
         string journal = Path.Join(data, "Runs", prepared.Record.Id.ToString("N") + ".journal");
+        byte[] originalManifest = File.ReadAllBytes(Path.ChangeExtension(journal, ".json"));
         FileStream? readLease = null, manifestLease = null;
         if (!afterFirstTarget) Directory.CreateDirectory(journal);
         try
@@ -93,10 +127,28 @@ public sealed class CleanupRunCoordinatorTests
                 manifestLease!.Dispose(); manifestLease = null; readLease!.Dispose(); readLease = null;
                 store.RecoverInterruptedRuns();
             }
-            var stopped = store.LoadRun(prepared.Record.Id)!;
-            Assert.Equal(CleanupRunState.Stopped, stopped.State);
-            Assert.True(CleanupRunOwnership.IsAlive(stopped));
-            Assert.Equal(afterFirstTarget ? 1 : 0, stopped.Receipts.Count(item => item.Outcome == CleanupOutcome.PermanentlyDeleted));
+            if (!afterFirstTarget)
+            {
+                // An unreadable journal must not be silently ignored. This
+                // empty fixture blocker predates execution and contains no
+                // attempt data; remove it to model repairing that obstruction.
+                Assert.Throws<UnauthorizedAccessException>(() => store.LoadRun(prepared.Record.Id));
+                var recovery = Assert.Single(store.LoadRunHeaders(), item => item.Id == prepared.Record.Id);
+                Assert.Equal(CleanupRunState.NeedsAttention, recovery.State);
+                Assert.NotNull(recovery.RecoveryError);
+                Directory.Delete(journal);
+            }
+            var retained = store.LoadRun(prepared.Record.Id)!;
+            Assert.Equal(afterFirstTarget ? CleanupRunState.Stopped : CleanupRunState.Review, retained.State);
+            if (afterFirstTarget) Assert.True(CleanupRunOwnership.IsAlive(retained));
+            else
+            {
+                // Reading the obstructed journal refuses approval before a
+                // worker is claimed; the original review remains untouched.
+                Assert.Null(retained.ApprovalClaimId);
+                Assert.Equal(originalManifest, File.ReadAllBytes(Path.ChangeExtension(journal, ".json")));
+            }
+            Assert.Equal(afterFirstTarget ? 1 : 0, retained.Receipts.Count(item => item.Outcome == CleanupOutcome.PermanentlyDeleted));
             Assert.Equal(afterFirstTarget ? 1 : 2, prepared.Record.Targets.Count(item => Directory.Exists(item.Location.Path)));
         }
         finally { manifestLease?.Dispose(); readLease?.Dispose(); }

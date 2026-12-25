@@ -18,6 +18,7 @@ internal sealed class CleanupRunStore
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = false, Converters = { new AutomaticCleanupRuleConverter() } };
     private readonly DiskAccess _files;
     private readonly ConcurrentDictionary<Guid, (Guid Claim, string Message)> _endedWorkers = new();
+    private readonly HashSet<Guid> _unreadableRuns = [];
     private readonly string _directory, _definitionsPath, _runsDirectory, _stopDirectory, _mutexName, _indexPath, _indexDirtyPath;
     internal string DirectoryPath => _directory;
     internal bool HasEndedWorkers => !_endedWorkers.IsEmpty;
@@ -72,7 +73,8 @@ internal sealed class CleanupRunStore
     internal void AppendReceipt(Guid id, CleanupTargetReceipt receipt) => Locked(() =>
     {
         RequireId(id);
-        if (!_files.FileExists(Path.Join(_runsDirectory, id.ToString("N") + ".json")))
+        using var manifest = OpenOptionalRead(Path.Join(_runsDirectory, id.ToString("N") + ".json"));
+        if (manifest is null)
             throw new InvalidOperationException("Save the captured cleanup manifest before recording an attempt.");
         _files.AppendAllTextDurable(Path.Join(_runsDirectory, id.ToString("N") + ".journal"), JsonSerializer.Serialize(receipt, Json) + "\n");
         return true;
@@ -131,7 +133,8 @@ internal sealed class CleanupRunStore
         string? reason = current is null || current.Revision != reserved.Definition.Revision
             ? "The saved cleanup changed or was removed during preparation. No review or cleanup was started."
             : IsStopRequested(reserved.Id) ? "Scheduled preparation was stopped."
-            : prepared.Definition.Schedule?.Automatic == true && !current.Enabled ? "Automatic cleanup was paused before execution." : null;
+            : prepared.Definition.Schedule?.Automatic == true && (!current.Enabled || current.RegisteredRevision != current.Revision
+                || current.ScheduleVerificationPending) ? "Automatic cleanup was paused or its schedule could not be verified before execution." : null;
         if (reason is not null)
         {
             SaveRunCore(reserved with { State = CleanupRunState.Stopped, UpdatedUtc = DateTimeOffset.UtcNow, Message = reason });
@@ -152,14 +155,15 @@ internal sealed class CleanupRunStore
     internal bool IsStopRequested(Guid id)
     {
         RequireId(id);
-        return _files.FileExists(Path.Join(_stopDirectory, id.ToString("N") + ".json"));
+        return IsPresent(Path.Join(_stopDirectory, id.ToString("N") + ".json"));
     }
 
     internal void ClearStop(Guid id) => Locked(() =>
     {
         RequireId(id);
         string path = Path.Join(_stopDirectory, id.ToString("N") + ".json");
-        if (_files.FileExists(path)) _files.DeleteFile(path);
+        try { _files.DeleteFile(path); }
+        catch (DirectoryNotFoundException) { }
         return true;
     });
 
@@ -184,11 +188,15 @@ internal sealed class CleanupRunStore
         var headers = LoadRunHeadersCore();
         // Missing data can mean an unavailable profile volume. Only positive
         // terminal state proves that an ended-worker marker is no longer needed.
-        foreach (var header in headers.Where(item => item.State is not (CleanupRunState.Running or CleanupRunState.Queued)))
+        foreach (var header in headers.Where(item => item.RecoveryError is null && item.State is not (CleanupRunState.Running or CleanupRunState.Queued)))
             _endedWorkers.TryRemove(header.Id, out _);
-        var active = headers.Where(item => item.State is CleanupRunState.Running or CleanupRunState.Queued).ToArray();
-        foreach (var run in active.Select(item => LoadRunCore(item.Id)!).Where(item => item is not null))
+        var active = headers.Where(item => item.RecoveryError is null && item.State is CleanupRunState.Running or CleanupRunState.Queued).ToArray();
+        foreach (var header in active)
         {
+            CleanupRunRecord? run;
+            try { run = LoadRunCore(header.Id); }
+            catch (Exception error) when (RecoveryFailure(error)) { continue; }
+            if (run is null) continue;
             bool endedHere = _endedWorkers.TryGetValue(run.Id, out var ended) && ended.Claim == run.ApprovalClaimId
                 && run.OwnerProcessId == Environment.ProcessId && run.OwnerStartedUtc == CleanupRunOwnership.CurrentStartedUtc;
             if (!endedHere && !CleanupRunOwnership.IsDefinitelyGone(run)) continue;
@@ -203,8 +211,8 @@ internal sealed class CleanupRunStore
 
     private IReadOnlyList<CleanupDefinition> LoadDefinitionsCore()
     {
-        if (!_files.FileExists(_definitionsPath)) return [];
-        var document = Read<DefinitionFile>(_definitionsPath, MaximumDefinitionsBytes);
+        var document = ReadOptional<DefinitionFile>(_definitionsPath, MaximumDefinitionsBytes);
+        if (document is null) return [];
         if (document.Version != 1 || document.Definitions is null || document.Definitions.Length > 256 || document.Definitions.Any(item => item is null))
             throw new InvalidDataException("Saved cleanup definitions have an unsupported format.");
         var definitions = document.Definitions.Select(item => item.Validate()).ToArray();
@@ -215,50 +223,115 @@ internal sealed class CleanupRunStore
 
     private IReadOnlyList<CleanupRunRecord> LoadRunsCore()
     {
-        if (!_files.DirectoryExists(_runsDirectory)) return [];
+        string[] paths;
+        try { paths = _files.EnumerateFiles(_runsDirectory, "*.json").ToArray(); }
+        catch (DirectoryNotFoundException) { return []; }
         var records = new List<CleanupRunRecord>();
-        foreach (string path in _files.EnumerateFiles(_runsDirectory, "*.json"))
+        foreach (string path in paths)
         {
             if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out Guid id)) continue;
-            var record = LoadRunCore(id);
-            if (record is not null) records.Add(record);
+            try
+            {
+                var record = LoadRunCore(id);
+                if (record is not null) records.Add(record);
+            }
+            catch (Exception error) when (RecoveryFailure(error)) { }
         }
         return records.OrderByDescending(item => item.CreatedUtc).ToArray();
     }
 
     private IReadOnlyList<CleanupRunHeader> LoadRunHeadersCore()
     {
-        if (_files.FileExists(_indexDirtyPath) || !_files.FileExists(_indexPath))
-            return RebuildRunHeadersCore();
-        RunIndex index;
-        try { index = Read<RunIndex>(_indexPath, 64 * 1024 * 1024); }
+        bool dirty = IsPresent(_indexDirtyPath);
+        RunIndex? index;
+        try { index = ReadOptional<RunIndex>(_indexPath, 64 * 1024 * 1024); }
         catch (InvalidDataException) { return RebuildRunHeadersCore(); }
-        if (index.Version != 1 || index.Runs is null || index.Runs.Any(item => item is null || item.Id == Guid.Empty || !Enum.IsDefined(item.State))
+        if (dirty || _unreadableRuns.Count > 0 || index is null) return RebuildRunHeadersCore();
+        if (index.Version != 1 || index.Runs is null || index.Runs.Any(item => item is null || item.Id == Guid.Empty || item.RecoveryScopes is null || !Enum.IsDefined(item.State))
             || index.Runs.Select(item => item.Id).Distinct().Count() != index.Runs.Length)
             return RebuildRunHeadersCore();
+        // Recovery entries are retried on each explicit read, so restoring a
+        // manifest/journal is sufficient; no app restart or destructive reset.
+        if (index.Runs.Any(item => item.RecoveryError is not null)) return RebuildRunHeadersCore();
         return index.Runs.OrderByDescending(item => item.CreatedUtc).ToArray();
     }
 
     private IReadOnlyList<CleanupRunHeader> RebuildRunHeadersCore()
     {
-        if (!_files.DirectoryExists(_runsDirectory)) return [];
-        var rebuilt = LoadRunsCore().Select(Header).ToArray();
-        Write(_indexPath, new RunIndex(1, rebuilt));
-        if (_files.FileExists(_indexDirtyPath)) _files.DeleteFile(_indexDirtyPath);
+        var rebuilt = new List<CleanupRunHeader>();
+        Guid[] ids;
+        try
+        {
+            ids = _files.EnumerateFiles(_runsDirectory, "*.json").Concat(_files.EnumerateFiles(_runsDirectory, "*.journal"))
+                .Select(path => Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out Guid id) ? id : Guid.Empty)
+                .Where(id => id != Guid.Empty).Distinct().ToArray();
+        }
+        catch (DirectoryNotFoundException) { return []; }
+        foreach (Guid id in ids)
+        {
+            string path = Path.Join(_runsDirectory, id.ToString("N") + ".json");
+            try
+            {
+                var record = LoadRunCore(id) ?? throw new IOException("The cleanup manifest is missing; its journal remains preserved.");
+                rebuilt.Add(Header(record));
+            }
+            catch (Exception error) when (RecoveryFailure(error))
+            {
+                CleanupRunHeader? captured = null;
+                try
+                {
+                    // A readable manifest establishes the complete captured
+                    // scope even when its newer journal is damaged. It cannot
+                    // establish which mutations completed.
+                    var manifest = Read<CleanupRunRecord>(path, 64 * 1024 * 1024);
+                    ValidateRecord(manifest);
+                    if (manifest.Id == id) captured = Header(manifest) with
+                    { RecoveryScopes = manifest.Targets.Select(item => item.Location.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() };
+                }
+                catch (Exception manifestError) when (RecoveryFailure(manifestError)) { }
+                captured ??= new(id, Guid.Empty, 0, "Unreadable cleanup " + id.ToString("N"),
+                    DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, CleanupRunState.NeedsAttention,
+                    "Recovery", null, null, true, 0, 0, 0, 0, 0, 0, 0, 0);
+                rebuilt.Add(captured with { State = CleanupRunState.NeedsAttention, HasUncertainOutcome = true,
+                    RecoveryError = error.Message, Message = "Receipt unavailable. Preserve its original manifest and journal; restore them and refresh to retry. " + error.Message });
+            }
+        }
+        Write(_indexPath, new RunIndex(1, rebuilt.ToArray()));
+        _files.DeleteFile(_indexDirtyPath);
         return rebuilt.OrderByDescending(item => item.CreatedUtc).ToArray();
     }
 
+    private static bool RecoveryFailure(Exception error) => error is IOException or InvalidDataException or UnauthorizedAccessException
+        or ArgumentException or InvalidOperationException or JsonException or NotSupportedException;
+
     private CleanupRunRecord? LoadRunCore(Guid id)
+    {
+        try
+        {
+            var record = ReadRunCore(id);
+            if (record is not null) _unreadableRuns.Remove(id);
+            return record;
+        }
+        catch (Exception error) when (RecoveryFailure(error))
+        { _unreadableRuns.Add(id); throw; }
+    }
+
+    private CleanupRunRecord? ReadRunCore(Guid id)
     {
         RequireId(id);
         string path = Path.Join(_runsDirectory, id.ToString("N") + ".json");
-        if (!_files.FileExists(path)) return null;
-        var record = Read<CleanupRunRecord>(path, 64 * 1024 * 1024);
-        ValidateRecord(record);
         string journalPath = Path.Join(_runsDirectory, id.ToString("N") + ".journal");
-        if (_files.FileExists(journalPath))
+        var record = ReadOptional<CleanupRunRecord>(path, 64 * 1024 * 1024);
+        if (record is null)
         {
-            using var input = _files.OpenRead(journalPath);
+            using var orphan = OpenOptionalRead(journalPath);
+            if (orphan is not null) throw new InvalidDataException("The cleanup manifest is missing; preserve its remaining attempt journal for recovery.");
+            return null;
+        }
+        ValidateRecord(record);
+        using var input = OpenOptionalRead(journalPath);
+        if (input is not null)
+        {
             if (input.Length > 64 * 1024 * 1024) throw new InvalidDataException("Cleanup attempt journal is too large.");
             using var reader = new StreamReader(input, Encoding.UTF8);
             var receipts = record.Receipts.ToDictionary(Key);
@@ -291,7 +364,7 @@ internal sealed class CleanupRunStore
         Write(_indexDirtyPath, new { record.Id });
         Write(Path.Join(_runsDirectory, record.Id.ToString("N") + ".json"), record);
         string journalPath = Path.Join(_runsDirectory, record.Id.ToString("N") + ".journal");
-        if (_files.FileExists(journalPath)) _files.DeleteFile(journalPath);
+        _files.DeleteFile(journalPath);
         index.Add(Header(record));
         Write(_indexPath, new RunIndex(1, index.ToArray()));
         _files.DeleteFile(_indexDirtyPath);
@@ -360,6 +433,33 @@ internal sealed class CleanupRunStore
     private T Read<T>(string path, long maximumBytes)
     {
         using var input = _files.OpenRead(path);
+        return Deserialize<T>(input, maximumBytes);
+    }
+
+    // Bool existence probes suppress access errors. Durable cleanup state may
+    // be absent only when opening/enumerating positively reports not-found.
+    private FileStream? OpenOptionalRead(string path)
+    {
+        try { return _files.OpenRead(path); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    private T? ReadOptional<T>(string path, long maximumBytes) where T : class
+    {
+        using var input = OpenOptionalRead(path);
+        return input is null ? null : Deserialize<T>(input, maximumBytes);
+    }
+
+    private bool IsPresent(string path)
+    {
+        try { _ = _files.GetAttributes(path); return true; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    private static T Deserialize<T>(Stream input, long maximumBytes)
+    {
         if (input.Length > maximumBytes) throw new InvalidDataException("Cleanup data is too large to read safely.");
         try { return JsonSerializer.Deserialize<T>(input, Json) ?? throw new InvalidDataException("Cleanup data is empty."); }
         catch (Exception error) when (error is JsonException or NotSupportedException or InvalidOperationException or ArgumentException)

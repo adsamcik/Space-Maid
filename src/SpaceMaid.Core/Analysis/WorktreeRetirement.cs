@@ -20,7 +20,7 @@ public sealed record ManagedWorktreePolicy(string Path, string IntegrationRefere
     }
 }
 
-public enum WorktreeRetirementState { Prepared, Quarantined, Finalizing, Completed, Restored, NeedsReview }
+public enum WorktreeRetirementState { Prepared, Quarantined, Finalizing, Completed, Restored, NeedsReview, RestoreOnly }
 public sealed record WorktreeRetirementEntry(string RelativePath, bool Directory, string Identity, long Length, long Written, long Created, string? Hash);
 public sealed record WorktreeRetirementRecord(Guid Id, ManagedWorktreePolicy Policy, string QuarantinePath, string Head,
     string CommonGitDirectory, DateTime QuarantinedUtc, WorktreeRetirementState State, IReadOnlyList<WorktreeRetirementEntry> Entries,
@@ -40,6 +40,9 @@ public sealed partial class WorktreeRetirement
     public WorktreeRetirement(string settingsPath) : this(settingsPath, DiskAccess.Default) { }
     public WorktreeRetirement(string settingsPath, DiskAccess files) => (this.settingsPath, _files) = (settingsPath, files);
     private const int EntryLimit = 4000;
+    // All persisted read/modify/save entry points acquire the shared mutation
+    // lease before this instance gate, including policy and history-only edits.
+    // Otherwise another instance could overwrite a just-persisted recovery intent.
     private readonly SemaphoreSlim _gate = new(1);
     public WorktreeRetirementSettings Load()
     {
@@ -87,8 +90,12 @@ public sealed partial class WorktreeRetirement
         return await GitWorktreeAnalyzer.AssessAsync(scan, location, integrationReference, token).ConfigureAwait(false);
     }
 
-    public async Task<ManagedWorktreePolicy> EnrollAsync(string path, string integrationReference, int inactiveDays, int graceDays,
+    public Task<ManagedWorktreePolicy> EnrollAsync(string path, string integrationReference, int inactiveDays, int graceDays,
         bool automatic, CancellationToken token = default)
+        => CleanupMutationLease.RunAsync(() => EnrollCapturedAsync(path, integrationReference, inactiveDays, graceDays, automatic, token), token);
+
+    private async Task<ManagedWorktreePolicy> EnrollCapturedAsync(string path, string integrationReference, int inactiveDays, int graceDays,
+        bool automatic, CancellationToken token)
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -109,10 +116,13 @@ public sealed partial class WorktreeRetirement
         finally { _gate.Release(); }
     }
 
-    public async Task SetAutomaticAsync(string path, bool automatic, CancellationToken token = default)
+    public Task SetAutomaticAsync(string path, bool automatic, CancellationToken token = default)
+        => CleanupMutationLease.RunAsync(() => SetAutomaticCapturedAsync(path, automatic, token), token);
+
+    private async Task SetAutomaticCapturedAsync(string path, bool automatic, CancellationToken token)
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
-        try { var state = Load(); Save(state with { Policies = state.Policies.Select(p => p.Path.Equals(path, StringComparison.OrdinalIgnoreCase) ? p with { Automatic = automatic } : p).ToArray() }); }
+        try { token.ThrowIfCancellationRequested(); var state = Load(); Save(state with { Policies = state.Policies.Select(p => p.Path.Equals(path, StringComparison.OrdinalIgnoreCase) ? p with { Automatic = automatic } : p).ToArray() }); }
         finally { _gate.Release(); }
     }
 
@@ -176,15 +186,29 @@ public sealed partial class WorktreeRetirement
         {
             var record = Find(id);
             if (record.State is WorktreeRetirementState.Completed or WorktreeRetirementState.Restored) throw new InvalidOperationException("This record has no quarantined checkout to restore.");
+            if (record.State == WorktreeRetirementState.NeedsReview) throw new InvalidOperationException("Choose Recheck recovery first to identify whether the remaining checkout can be restored safely.");
             if (record.State == WorktreeRetirementState.Prepared && _files.DirectoryExists(record.Policy.Path) && !_files.DirectoryExists(record.QuarantinePath))
             { record = record with { State = WorktreeRetirementState.Restored, Message = "The move had not started. The original checkout remains in place." }; Put(record); return record; }
             if (_files.DirectoryExists(record.Policy.Path) || _files.FileExists(record.Policy.Path)) throw new IOException("The original location is occupied. Nothing was overwritten.");
             using (var root = RetirementLease.Open(record.QuarantinePath, false))
                 if (root.Entry.Identity != record.Policy.RootIdentity) throw new IOException("The quarantined root was replaced.");
+            if (record.State == WorktreeRetirementState.RestoreOnly)
+            {
+                using var pointer = RetirementLease.Open(System.IO.Path.Join(record.QuarantinePath, ".git"), false, token);
+                if (!RecoveryPointerMatches(record, pointer.Entry with { RelativePath = ".git" }))
+                    throw new IOException("Git metadata changed after recovery was checked. Choose Recheck recovery; the remaining files were kept.");
+            }
+            using var metadata = new GitWorktreeAnalyzer.MetadataGuard(token);
+            metadata.Ancestors(record.CommonGitDirectory);
+            metadata.File(System.IO.Path.Join(record.CommonGitDirectory, "config"));
+            GitWorktreeAnalyzer.RejectUnsafeConfig(System.IO.Path.Join(record.CommonGitDirectory, "config"));
             var result = await new GitWorktreeAnalyzer.GitReader(record.CommonGitDirectory, token)
                 .Run("worktree", "move", "--", record.QuarantinePath, record.Policy.Path).ConfigureAwait(false);
             if (result.Code != 0) throw new IOException("Git could not restore this checkout. Its files and recovery record were kept. " + Detail(result.Error));
-            record = record with { State = WorktreeRetirementState.Restored, Message = "Checkout restored to its original location. Automatic retirement paused; no branch was deleted." };
+            string restoredMessage = record.State == WorktreeRetirementState.RestoreOnly
+                ? "Remaining checkout restored to its original location. Missing tracked files remain recoverable from " + record.RecoveryReference + ". Automatic retirement paused; no branch was deleted."
+                : "Checkout restored to its original location. Automatic retirement paused; no branch was deleted.";
+            record = record with { State = WorktreeRetirementState.Restored, Message = restoredMessage };
             var state = Load(); Save(state with { Policies = state.Policies.Select(p => p.Path == record.Policy.Path ? p with { Automatic = false } : p).ToArray(),
                 Records = state.Records.Where(r => r.Id != record.Id).Append(record).ToArray() });
             return record;
@@ -295,9 +319,9 @@ public sealed partial class WorktreeRetirement
     { var state = Load(); Save(state with { Records = state.Records.Where(r => r.Id != record.Id).Append(record).ToArray() }); }
     private void Save(WorktreeRetirementSettings state)
     {
-        if (state.Policies.Count > 32 || state.Records.Count > 128) throw new IOException("Managed worktree record limit reached. Keep recovery records before enrolling more checkouts.");
+        if (state.Policies.Count > 32 || state.Records.Count > 128) throw new IOException("Managed worktree record limit reached. Stop managing inactive checkouts or remove completed/restored history; unfinished recovery must stay.");
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(state);
-        if (json.Length > 4 * 1024 * 1024) throw new IOException("Managed worktree recovery records exceed 4 MiB. Preserve existing records before enrolling more checkouts.");
+        if (json.Length > 4 * 1024 * 1024) throw new IOException("Managed worktree recovery records exceed 4 MiB. Remove completed/restored history to free space; unfinished recovery must stay.");
         _files.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(settingsPath))!);
         string temporary = settingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try { _files.WriteAllBytes(temporary, json); _files.MoveFile(temporary, settingsPath, true); }

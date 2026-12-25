@@ -343,6 +343,10 @@ internal partial class CleanupWorkspace : UserControl
     {
         if (BuildFields is null || OptionsSummary is null || WeeklyFields is null) return;
         BuildFields.Visibility = BuildCheck.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        BuildSummaryText.Visibility = BuildFields.Visibility;
+        BuildSummaryText.Text = int.TryParse(DaysBox.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int days) && days is >= 1 and <= 365
+            ? $"Verified rebuildable folders · {days}+ days inactive"
+            : "Choose an inactivity period from 1 to 365 days in More cleanup options.";
         UseCurrentScanButton.Visibility = _latestScan is not null && !string.Equals(_latestScan.RootPath, _definition.DiscoveryRootPath, StringComparison.OrdinalIgnoreCase)
             ? Visibility.Visible : Visibility.Collapsed;
         WorktreeFields.Visibility = WorktreeCheck.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
@@ -354,7 +358,8 @@ internal partial class CleanupWorkspace : UserControl
         int otherRules = _manualChoices.Values.Count(value => value);
         if (otherRules > 0) options.Add($"{otherRules:N0} other selected types");
         if (exclusions > 0) options.Add($"{exclusions:N0} exclusions");
-        OptionsSummary.Text = options.Count == 0 ? "Caches, worktrees and exclusions" : string.Join(" · ", options);
+        OptionsSummary.Text = options.Count > 0 ? string.Join(" · ", options)
+            : BuildCheck.IsChecked == true ? "Build settings, caches, worktrees and exclusions" : "Caches, worktrees and exclusions";
         bool automaticEligible = BuildCheck.IsChecked == true && CacheCheck.IsChecked != true && WorktreeCheck.IsChecked != true && !_manualChoices.Values.Any(selected => selected);
         AutomaticRadio.IsEnabled = automaticEligible;
         if (!automaticEligible && AutomaticRadio.IsChecked == true) { _writing = true; AskFirstRadio.IsChecked = true; _writing = false; }
@@ -485,11 +490,17 @@ internal partial class CleanupWorkspace : UserControl
     private async void UpdateEstimate_Click(object sender, RoutedEventArgs e) => await RefreshPreviewAsync(true);
     private void Inspect_Click(object sender, RoutedEventArgs e)
     {
-        _inspecting = !_inspecting; UpdateInspector();
-        if (_inspecting) InspectorHost.BringIntoView();
+        _inspecting = !_inspecting;
+        UpdateInspector();
+        if (_inspecting) _inspector.FocusCurrentTab();
     }
     private void Kept_Click(object sender, RoutedEventArgs e)
-    { _inspecting = true; UpdateInspector(); _inspector.ShowKept(); InspectorHost.BringIntoView(); }
+    {
+        _inspecting = true;
+        UpdateInspector();
+        _inspector.ShowKept();
+        _inspector.FocusCurrentTab();
+    }
     private void Browse_Click(object sender, RoutedEventArgs e) => BrowseRequested?.Invoke();
 
     private void UpdateInspector()
@@ -611,8 +622,19 @@ internal partial class CleanupWorkspace : UserControl
         try
         {
             var data = await Task.Run(() => (Definitions: _store.LoadDefinitions(), Runs: _store.LoadRunHeaders()));
+            // Explicit library entry/retry is a bounded recovery opportunity,
+            // without querying native tasks on the three-second status timer.
+            if (data.Definitions.Any(item => item.Enabled && item.ScheduleVerificationPending))
+            {
+                await _schedules.ReconcileAsync();
+                data = await Task.Run(() => (Definitions: _store.LoadDefinitions(), Runs: _store.LoadRunHeaders()));
+            }
             if (!IsCurrentNavigation(navigation)) return; LibraryPanel.Children.Clear();
             AddLibraryHeading(history ? "History" : "Saved cleanups");
+            foreach (var run in data.Runs.Where(run => run.RecoveryError is not null))
+                AddLibraryRow(run.Name, run.Message ?? "Receipt unavailable. Keep its original files for recovery.",
+                    ("Open recovery folder", () => { RevealRequested?.Invoke(Path.Join(_store.DirectoryPath, "Runs")); return Task.CompletedTask; }),
+                    ("Retry reading receipt", async () => await ShowLibraryAsync(history)));
             if (!history)
             {
                 foreach (var run in data.Runs.Where(run => run.State == CleanupRunState.Review))
@@ -620,8 +642,11 @@ internal partial class CleanupWorkspace : UserControl
                         ("Review", async () => await OpenRecordByIdAsync(run.Id)), ("Dismiss", async () => { _store.TryTransitionReview(run.Id, CleanupRunState.Dismissed); await ShowLibraryAsync(false); }));
                 foreach (var definition in data.Definitions)
                 {
-                    string status = definition.Schedule is null ? "Run manually" : (definition.Enabled ? "Every " : "Paused · ") + definition.Schedule.Day + " " + definition.Schedule.Time.ToString("HH:mm") + (definition.Schedule.Automatic ? " · Automatic" : " · Ask first");
+                    string status = definition.Schedule is null ? "Run manually" : (definition.Enabled
+                        ? definition.ScheduleVerificationPending ? "Verification pending · " : "Every " : "Paused · ")
+                        + definition.Schedule.Day + " " + definition.Schedule.Time.ToString("HH:mm") + (definition.Schedule.Automatic ? " · Automatic" : " · Ask first");
                     var actions = new List<(string, Func<Task>)> { ("Use cleanup", async () => await UseDefinitionAsync(definition)) };
+                    if (definition.Enabled && definition.ScheduleVerificationPending) actions.Add(("Retry verification", async () => await ShowLibraryAsync(false)));
                     if (definition.Schedule is not null) actions.Add((definition.Enabled ? "Pause" : "Resume", async () => { await _schedules.PauseAsync(definition.Id, definition.Enabled, CancellationToken.None); await ShowLibraryAsync(false); }));
                     actions.Add(("Remove", async () => { await _schedules.DeleteAsync(definition.Id, CancellationToken.None); await ShowLibraryAsync(false); }));
                     AddLibraryRow(definition.Name, status + (definition.ScheduleError is { Length: > 0 } error ? " · " + error : "") + Environment.NewLine + Describe(definition), actions.ToArray());
@@ -630,7 +655,7 @@ internal partial class CleanupWorkspace : UserControl
             }
             else
             {
-                foreach (var run in data.Runs.OrderByDescending(run => run.CreatedUtc).Take(_historyLimit))
+                foreach (var run in data.Runs.Where(run => run.RecoveryError is null).OrderByDescending(run => run.CreatedUtc).Take(_historyLimit))
                     AddLibraryRow(run.Name, run.CreatedUtc.ToLocalTime().ToString("g") + " · " + run.Source + " · " + run.State + Environment.NewLine + run.Message,
                         ("View run", async () => await OpenRecordByIdAsync(run.Id)));
                 if (data.Runs.Count == 0) AddLibraryText("No cleanup runs yet.");

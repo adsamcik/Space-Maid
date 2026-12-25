@@ -33,8 +33,8 @@ public partial class MainWindow
         bool single = selected.Length == 1 && !_selectionIsGroup;
         var row = single ? selected[0] : null;
         bool current = _snapshot is { } scan && selected.Length > 0
-            && selected.All(item => ReferenceEquals(item.Scan, scan));
-        bool available = current && CanUseFolderMenu(_snapshot!);
+            && selected.All(item => ReferenceEquals(item.Scan, scan) && !item.IsRemoved);
+        bool available = current && CanOpenEntryMenu(_snapshot!);
         string? binRoot = row is { Entry.IsDirectory: true } ? RecycleBinService.RootForFolder(row.Scan.EntryPath(row.Entry.LinkIndex)!) : null;
         string? blocked = _selectionIsGroup ? "Select an individual folder to act on it."
             : _foregroundBusy || _work is not null ? "Updating results. File actions will be available when this finishes."
@@ -59,7 +59,7 @@ public partial class MainWindow
 
     private void OpenSelection_Click(object sender, RoutedEventArgs e)
     {
-        if (_snapshot is not { } scan || !CanUseFolderMenu(scan) || _selectionIsGroup) return;
+        if (_snapshot is not { } scan || !CanOpenEntryMenu(scan) || _selectionIsGroup) return;
         var selected = SelectedTreeRows();
         if (selected.Length != 1 || !ReferenceEquals(selected[0].Scan, scan)
             || scan.EntryPath(selected[0].Entry.LinkIndex) is not { } path) return;
@@ -70,7 +70,7 @@ public partial class MainWindow
 
     private async void RecycleSelection_Click(object sender, RoutedEventArgs e)
     {
-        if (_snapshot is not { } scan || !CanUseFolderMenu(scan) || _selectionIsGroup) return;
+        if (_snapshot is not { } scan || !CanOpenEntryMenu(scan) || _selectionIsGroup) return;
         var selected = SelectedTreeRows();
         if (selected.Length == 1 && selected[0].Entry.IsDirectory
             && RecycleBinService.RootForFolder(scan.EntryPath(selected[0].Entry.LinkIndex)!) is { } root)
@@ -83,7 +83,7 @@ public partial class MainWindow
         var selected = SelectedTreeRows();
         if (_selectionIsGroup || selected.Length == 0) return;
         var menu = SelectionMoreButton.ContextMenu;
-        if (!PrepareFolderMenu(menu, selected[0].Scan, selected[0].Entry.LinkIndex, treeMenu: true)) return;
+        if (!PrepareEntryMenu(menu, selected[0].Scan, selected[0].Entry.LinkIndex, treeMenu: true)) return;
         menu.PlacementTarget = SelectionMoreButton;
         menu.Placement = PlacementMode.Top;
         menu.IsOpen = true;

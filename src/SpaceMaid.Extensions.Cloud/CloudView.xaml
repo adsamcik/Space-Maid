@@ -20,11 +20,11 @@
                         <MenuItem Header="Proton Drive" Tag="Proton Drive" Click="AddProvider_Click"/>
                     </ContextMenu></Button.ContextMenu>
                 </Button>
-                <Button x:Name="FindButton" Content="Find drives" Click="Find_Click"/>
+                <Button x:Name="FindButton" Content="Refresh drives" Click="Find_Click"/>
             </StackPanel>
             <TextBlock Text="Cloud drives" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
-        <TextBlock x:Name="StatusText" Grid.Row="1" Text="Find connected drives or add a sync folder." TextWrapping="Wrap" FontSize="12" Margin="0,0,0,8" AutomationProperties.LiveSetting="Polite"/>
+        <TextBlock x:Name="StatusText" Grid.Row="1" TextWrapping="Wrap" FontSize="12" Margin="0,0,0,8" AutomationProperties.LiveSetting="Polite"/>
         <Grid Grid.Row="2">
             <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
             <DockPanel>
@@ -43,6 +43,7 @@
                 <DockPanel Margin="0,0,0,8">
                     <Button x:Name="UpButton" Content="Up" Click="Up_Click" DockPanel.Dock="Left" Margin="0,0,8,0" IsEnabled="False"/>
                     <Button x:Name="RefreshButton" Content="Refresh" Click="Refresh_Click" DockPanel.Dock="Right" Margin="8,0,0,0" IsEnabled="False"/>
+                    <Button x:Name="LoadMoreButton" Content="Load more" Click="LoadMore_Click" DockPanel.Dock="Right" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="Load the next page without losing your filter or selection."/>
                     <TextBox x:Name="FolderPath" IsReadOnly="True" VerticalContentAlignment="Center" AutomationProperties.Name="Current cloud folder"/>
                 </DockPanel>
                 <DockPanel Grid.Row="1" Margin="0,0,0,8">
@@ -84,7 +85,7 @@
                         ToolTip="Open the provider in your browser and verify the account before deleting anything."/>
             </WrapPanel>
             <TextBlock x:Name="ActionHint" Text="Local space only. Cloud quota and files outside these folders are managed in the provider’s app." FontSize="12" Opacity="0.75" TextWrapping="Wrap" Margin="0,7,0,0"/>
-            <Expander Header="Details" FontSize="12" Margin="0,6,0,0"><TextBlock x:Name="DetailsText" Text="Measure folders to compare file lengths and reported disk allocation across the folders this provider exposes." TextWrapping="Wrap" Margin="0,5,0,0"/></Expander>
+            <Expander Header="Details" FontSize="12" Margin="0,6,0,0"><ScrollViewer MaxHeight="160" VerticalScrollBarVisibility="Auto"><TextBlock x:Name="DetailsText" Text="Measure folders to compare file sizes and reported disk allocation. Freeing local space requires an installed provider with Windows online-only support." TextWrapping="Wrap" Margin="0,5,0,0"/></ScrollViewer></Expander>
         </StackPanel>
     </Grid>
 </UserControl>

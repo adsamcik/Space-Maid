@@ -200,8 +200,6 @@ public sealed partial class DiskAccess
         public void Dispose() { foreach (var handle in Handles) handle.Dispose(); }
     }
 
-    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode)]
-    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
     [DllImport("advapi32.dll")]
     private static extern int GetSecurityInfo(SafeFileHandle handle, uint type, uint info, nint owner, nint group,
         nint dacl, nint sacl, out nint descriptor);

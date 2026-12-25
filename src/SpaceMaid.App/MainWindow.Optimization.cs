@@ -20,7 +20,8 @@ public partial class MainWindow
     private void UpdateOptimizationAvailability(bool busy)
     {
         bool available = !_closing && !_scanning && !busy && _work is null && (_snapshot is not null || ExtensionsReady);
-        string hint = _scanning ? "Available after scan" : _snapshot is null ? "Scan for generated files" : "Available when idle";
+        string hint = available ? "Tools available now" : _scanning ? "Available after scan"
+            : _snapshot is null ? "Scan for generated files" : "Available when idle";
         string help = available ? "Review optimization actions from enabled extensions. Native tools are available without a scan."
             : _scanning ? "Wait for the scan to finish, then choose rules and preview files."
             : _snapshot is null ? "Complete a scan to choose rules and preview generated files."
@@ -76,11 +77,19 @@ public partial class MainWindow
     private async Task OpenOptimizationWindowAsync()
     {
         var scan = _snapshot;
+        string scope = scan?.RootPath ?? _currentPath;
         var findings = _rows.Select(row => row.Item).ToArray();
         var integration = CreateOptimizationIntegration(scan?.RootPath ?? _currentPath);
         _optimizationWindow = new(scan, findings, Operations, _optimizationSettings, SaveOptimizationPolicy,
-            (preview, policy, token) => scan is null ? throw new InvalidOperationException("Scan a location before deleting generated files.")
-                : StartOptimizationAsync(scan, findings, preview, policy, token), _optimizationSettingsError, integration) { Owner = this };
+            (preview, policy, token) => ReadOptimizationInventory(scope) is { IsCurrent: true } current
+                ? StartOptimizationAsync(current.Scan, current.Findings, preview, policy, token)
+                : throw new InvalidOperationException("Refresh the affected inventory and review files before deleting generated files."),
+            _optimizationSettingsError, integration)
+        {
+            Owner = this,
+            ReadInventory = () => ReadOptimizationInventory(scope),
+            RecheckInventory = token => RecheckOptimizationInventoryAsync(scope, token)
+        };
         var window = _optimizationWindow;
         try { _optimizationWindow.ShowDialog(); }
         finally { _optimizationWindow = null; }
@@ -97,6 +106,32 @@ public partial class MainWindow
             }
             catch (Exception error) { StatusText.Text = "Could not open the extension workflow. " + error.GetBaseException().Message; }
         }
+    }
+
+    internal OptimizationInventory? ReadOptimizationInventory(string scope)
+        => _snapshot is { } scan && scan.RootPath.Equals(scope, StringComparison.OrdinalIgnoreCase)
+            ? new(scan, _rows.Select(row => row.Item).ToArray(), !_scanStale && !ReferenceEquals(_fullRescanRecovery, scan), RequiresInventoryRescan(scan))
+            : null;
+
+    internal async Task RecheckOptimizationInventoryAsync(string scope, CancellationToken token)
+    {
+        if (_closing || _work is not null || _browsing || ReadOptimizationInventory(scope) is not { IsCurrent: false, RequiresFullRescan: false } inventory) return;
+        var requests = _staleScopes.ToArray();
+        if (requests.Length == 0) return;
+        using var work = CancellationTokenSource.CreateLinkedTokenSource(token, _extensionLifetime.Token);
+        using var log = StartActionLog("optimization-inventory-recheck", scope);
+        _work = work; SetBusy(true);
+        try { await RefreshAffectedAsync(inventory.Scan, requests, "Affected optimization folders rechecked.", work.Token, log); }
+        catch (Exception error) when (CleanupBatch.IsExpected(error))
+        {
+            if (!_closing)
+            {
+                MarkScanStale("Affected optimization folders could not be rechecked. " + error.Message, requests);
+                if (ScanRechecker.RequiresFullRescan(error)) OfferFullInventoryRescan(inventory.Scan);
+            }
+            throw;
+        }
+        finally { _work = null; if (!_closing) { ShowActionLogError(log); SetBusy(false); } }
     }
 
     private OptimizationIntegration CreateOptimizationIntegration(string scope)
@@ -144,12 +179,16 @@ public partial class MainWindow
         using var log = new ScanLog(Path.Join(LogDirectory, "Optimization"));
         _work = work; SetBusy(true);
         OptimizationResult? completed = null;
+        bool executionStarted = false;
         // Persist the attempt before mutation: failures cannot create a tight
         // retry loop, and settings must be writable before unattended deletion.
         try
         {
+            // Retain the hourly backoff in memory even when the log itself is
+            // unavailable. Durable settings and logging still gate execution.
+            _optimizationSettings = _optimizationSettings with { LastRunUtc = DateTime.UtcNow };
             if (log.FilePath is null || log.Error is not null) throw new IOException("Optimization needs a writable activity log.");
-            _optimizationSettings = _optimizationSettings with { LastRunUtc = DateTime.UtcNow, LastLog = log.FilePath };
+            _optimizationSettings = _optimizationSettings with { LastLog = log.FilePath };
             _optimizationSettings.Save(OptimizationSettingsPath);
             preview ??= await Operations.PreviewOptimizationAsync(scan, findings, policy, work.Token,
                 _optimizationSettings.Cursor, _optimizationSettings.Cooldowns);
@@ -159,7 +198,16 @@ public partial class MainWindow
             if (log.Error is not null) throw new IOException("Optimization could not write its activity log.");
             var progress = new Progress<OptimizationFileResult>(result =>
             { if (!_closing) StatusText.Text = "Optimizing · " + result.Path; });
-            var result = await Operations.OptimizeAsync(scan, findings, preview, policy, DiscoverOpportunities, work.Token, log.Record, progress);
+            var result = await Operations.OptimizeAsync(scan, findings, preview, policy, DiscoverOpportunities, work.Token,
+                (name, data) =>
+                {
+                    log.Record(name, data);
+                    if (name == FileOperations.OptimizationExecutionStarting)
+                    {
+                        if (log.Error is not null) throw new IOException("Optimization could not write its activity log; no execution started.");
+                        executionStarted = true;
+                    }
+                }, progress);
             completed = result;
             foreach (var file in result.Files) log.Record("optimization-file", file);
             string summary = $"Optimization · {result.DeletedCount:N0} files deleted · {SizeText.Format(result.RemovedLogicalBytes)} in file contents removed"
@@ -187,12 +235,36 @@ public partial class MainWindow
         }
         catch (Exception error) when (CleanupBatch.IsExpected(error))
         {
-            log.Record("optimization-stopped", new { Error = error.ToString() });
-            if (!_closing) MarkScanStale("Optimization stopped. Scan again to check affected locations.", [new(scan.RootPath)]);
+            log.Record("optimization-stopped", new { Error = error.ToString(), executionStarted });
+            if (!_closing)
+            {
+                var affected = OptimizationRecoveryScopes(preview, completed, executionStarted);
+                if (affected.Length > 0)
+                {
+                    MarkScanStale("Optimization stopped. Recheck the affected folders to update results. " + error.Message, affected);
+                    if (ScanRechecker.RequiresFullRescan(error)) OfferFullInventoryRescan(scan);
+                }
+                else StatusText.Text = (completed is null ? "Optimization did not start. No generated files were changed. "
+                    : "No generated files were removed. Results could not finish updating. ") + error.Message;
+            }
             if (completed is not null) return completed with { Cancelled = completed.Cancelled || work.IsCancellationRequested,
                 Note = "Files listed as deleted remain deleted. Results could not finish updating: " + error.Message };
             throw;
         }
         finally { _work = null; if (!_closing) SetBusy(false); }
+    }
+
+    internal static ScanRecheckRequest[] OptimizationRecoveryScopes(OptimizationPreview? preview,
+        OptimizationResult? completed, bool executionStarted)
+    {
+        if (!executionStarted || preview is null) return [];
+        // Without a complete receipt, any approved file may have been reached.
+        // A completed receipt narrows the scope to changed or uncertain items.
+        var uncertain = completed is null || completed.Cancelled ? null : completed.Files
+            .Where(file => file.Outcome is OptimizationOutcome.Deleted or OptimizationOutcome.Failed)
+            .Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return preview.Files.Where(file => uncertain is null || uncertain.Contains(file.Path))
+            .Select(file => new ScanRecheckRequest(file.ContainerPath))
+            .DistinctBy(request => request.Path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 }

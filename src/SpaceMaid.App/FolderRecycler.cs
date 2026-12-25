@@ -9,6 +9,11 @@ namespace SpaceMaid.App;
 #endif
 
 internal sealed record RecycleResult(bool Cancelled, string? RecycledPath);
+internal sealed class RecycleUnavailableException(string item, bool mayHaveMoved)
+    : IOException($"Windows can’t move this {item} to the Recycle Bin.")
+{
+    public bool MayHaveMoved { get; } = mayHaveMoved;
+}
 
 // Windows owns the Recycle Bin. Run its silent COM operation on a dedicated
 // STA; the cleanup run owns progress, cancellation and error presentation.
@@ -22,6 +27,7 @@ internal static class FolderRecycler
     private const int UnspecifiedFailure = unchecked((int)0x80004005);
     private const uint OperationFlags = 0x00080000 | 0x20000000 | 0x00100000 | 0x00000614;
     private const uint ShowElevationPrompt = 0x00040000; // FOFX_SHOWELEVATIONPROMPT
+    private const uint RecycleIfPossible = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
 
     internal sealed class PermissionException(string message, int result) : IOException(message, result);
     internal sealed class RepairablePermissionException(string path, int result)
@@ -31,7 +37,7 @@ internal static class FolderRecycler
     }
     internal sealed class SharingException(int result) : IOException("A file is in use. Check which apps have it open, then try again.", result);
 
-    public static Task<RecycleResult> RecycleAsync(FolderDeletionTarget target, nint owner, CancellationToken token,
+    public static Task<RecycleResult> RecycleAsync(DeletionTarget target, nint owner, CancellationToken token,
         Action<string, object>? diagnostic = null, Action? validateContents = null)
         => StartAsync(target, owner, token, diagnostic, validateContents, administratorRetry: false);
 
@@ -43,11 +49,11 @@ internal static class FolderRecycler
         CancellationToken token, Action<string, object>? diagnostic, Action? validateContents)
         => StartAsync(target, owner, token, diagnostic, validateContents, administratorRetry: true);
 
-    private static Task<RecycleResult> StartAsync(FolderDeletionTarget target, nint owner, CancellationToken token,
+    private static Task<RecycleResult> StartAsync(DeletionTarget target, nint owner, CancellationToken token,
         Action<string, object>? diagnostic, Action? validateContents, bool administratorRetry)
         => CleanupMutationLease.RunAsync(() => RecycleCapturedAsync(target, owner, token, diagnostic, validateContents, administratorRetry), token);
 
-    private static Task<RecycleResult> RecycleCapturedAsync(FolderDeletionTarget target, nint owner, CancellationToken token,
+    private static Task<RecycleResult> RecycleCapturedAsync(DeletionTarget target, nint owner, CancellationToken token,
         Action<string, object>? diagnostic, Action? validateContents, bool administratorRetry)
     {
         var completion = new TaskCompletionSource<RecycleResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -61,12 +67,13 @@ internal static class FolderRecycler
         return completion.Task;
     }
 
-    private static RecycleResult Recycle(FolderDeletionTarget target, nint owner, CancellationToken token,
+    private static RecycleResult Recycle(DeletionTarget target, nint owner, CancellationToken token,
         Action<string, object>? diagnostic, Action? validateContents, bool administratorRetry)
     {
         token.ThrowIfCancellationRequested();
         target.ValidateCurrent();
         validateContents?.Invoke();
+        if (!target.IsDirectory) return RecycleFile(target, token, diagnostic);
         IFileOperation? operation = null;
         IShellItem? item = null;
         uint cookie = 0;
@@ -94,15 +101,19 @@ internal static class FolderRecycler
             {
                 target.Path, HResult = $"0x{result:X8}", ItemHResult = $"0x{sink.Result:X8}",
                 FinishHResult = $"0x{sink.FinishResult:X8}", aborted, sink.CallbackCount, sink.RootCompleted, sink.RecycledPath,
-                sink.ItemMayHaveMoved,
-                sink.CannotRecycle, sink.ValidationError
+                sink.ItemMayHaveMoved, sink.CannotRecycle, sink.TransferAllowed, sink.ValidationError
             });
-            if (sink.CannotRecycle)
-                throw new IOException("Windows cannot recycle this folder. Check this drive's Recycle Bin settings. Permanent deletion was blocked.");
             if (sink.ValidationError is { } validation) throw new IOException(validation);
             int failure = GetShellFailure(result, sink.Result, sink.FinishResult);
+            // A refused permanent transfer is a Recycle Bin refusal even when
+            // Windows subsequently reports that it aborted the operation.
+            if (!token.IsCancellationRequested && sink.RecycledPath is null
+                && (sink.CannotRecycle || IsRecycleUnavailable(failure)))
+                throw new RecycleUnavailableException("folder", sink.TransferAllowed || sink.ItemMayHaveMoved);
             if (GetCancellation(failure, administratorRetry && aborted, sink.RecycledPath, token) is { } cancellation)
                 return cancellation;
+            if (sink.CannotRecycle)
+                throw new IOException("Windows could not recycle all items. Recheck the folder before trying again.");
             if (!administratorRetry && !sink.ItemMayHaveMoved && IsPermissionFailure(failure))
             {
                 throw new PermissionException("Windows denied access. Check folder permissions, then try again.", failure);
@@ -119,7 +130,7 @@ internal static class FolderRecycler
             // A successful HRESULT alone is insufficient: a non-null new item
             // is Windows' evidence that it was recycled rather than destroyed.
             if (!sink.RootCompleted || sink.RecycledPath is null)
-                throw new IOException("Windows did not confirm a Recycle Bin destination. Rescan to check the folder's current state.");
+                throw new IOException("Windows did not confirm a Recycle Bin destination. Recheck the item's location.");
             target.ValidateRecycledIdentity(sink.RecycledPath);
             diagnostic?.Invoke("recycle-verified", new { target.Path, sink.RecycledPath });
             return new(false, sink.RecycledPath);
@@ -135,10 +146,58 @@ internal static class FolderRecycler
         }
     }
 
+    private static RecycleResult RecycleFile(DeletionTarget target, CancellationToken token, Action<string, object>? diagnostic)
+    {
+        using var pathLease = target.HoldFileRecyclePath(token, out string shellPath);
+        IShellItem? item = null, parent = null, bin = null, recycled = null;
+        ITransferSource? transfer = null;
+        try
+        {
+            Guid shellItemId = typeof(IShellItem).GUID;
+            Guid recycleBinId = new("B7534046-3ECB-4C18-BE4E-64CD4CB7D6AC");
+            Guid transferHandlerId = new("D5E346A1-F753-4932-B403-4574800E2498");
+            Guid transferSourceId = typeof(ITransferSource).GUID;
+            Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(shellPath, 0, ref shellItemId, out item));
+            item.GetDisplayName(0x80058000, out string source); // SIGDN_FILESYSPATH
+            if (!source.Equals(shellPath, StringComparison.Ordinal))
+                throw new IOException("Windows requested a file outside the confirmed location.");
+            Marshal.ThrowExceptionForHR(SHGetKnownFolderItem(ref recycleBinId, 0, 0, ref shellItemId, out bin));
+            item.GetParent(out parent);
+            parent.BindToHandler(0, ref transferHandlerId, ref transferSourceId, out transfer);
+            token.ThrowIfCancellationRequested();
+            target.ValidateCurrent();
+
+            // RecycleItem reports the failure without invoking permanent
+            // deletion when the Shell cannot fit a file in the bin.
+            diagnostic?.Invoke("recycle-native-start", new { target.Path, Method = "RecycleItem" });
+            int result = transfer.RecycleItem(item, bin, RecycleIfPossible, out recycled);
+            diagnostic?.Invoke("recycle-native-finish", new { target.Path, HResult = $"0x{result:X8}" });
+            if (result is CancelledHResult or ShellUserCancelled or ShellEngineCancelled) return new(true, null);
+            if (recycled is null && IsRecycleUnavailable(result))
+            {
+                token.ThrowIfCancellationRequested();
+                target.ValidateCurrent();
+                throw new RecycleUnavailableException("file", mayHaveMoved: false);
+            }
+            ThrowIfFailed(result);
+            if (recycled is null)
+                throw new IOException("Windows did not confirm a Recycle Bin destination. Recheck the item's location.");
+            recycled.GetDisplayName(0x80058000, out string destination);
+            target.ValidateRecycledIdentity(destination);
+            diagnostic?.Invoke("recycle-verified", new { target.Path, RecycledPath = destination });
+            return new(false, destination);
+        }
+        finally
+        {
+            foreach (object? itemToRelease in new object?[] { recycled, transfer, bin, parent, item })
+                if (itemToRelease is not null) Marshal.FinalReleaseComObject(itemToRelease);
+        }
+    }
+
     // Testable policy gate as well as a live PreDeleteItem guard. Windows must
     // request recycling; a permanent-delete callback is never accepted.
     internal static int DeletePermission(uint flags, CancellationToken token) => token.IsCancellationRequested
-        ? CancelledHResult : (flags & 0x80) == 0 ? CannotRecycleHResult : 0;
+        ? CancelledHResult : (flags & RecycleIfPossible) == 0 ? CannotRecycleHResult : 0;
 
     internal static int GetShellFailure(int operationResult, int itemResult, int finishResult)
     {
@@ -174,6 +233,9 @@ internal static class FolderRecycler
 
     private static bool IsItemAccessDenied(int result) => unchecked((uint)result) == 0x80270021;
 
+    private static bool IsRecycleUnavailable(int result) => unchecked((uint)result) is
+        0x80270036 or 0x80270037 or 0x80270038 or 0x8027003A;
+
     private static void ThrowIfFailed(int result)
     {
         if (result >= 0) return;
@@ -184,9 +246,9 @@ internal static class FolderRecycler
             0x80070020 or 0x80070021 or 0x80270027 or 0x80270028 => "A file is in use. Close the app using it, then try again.",
             0x80270022 => "Windows denied access to the Recycle Bin. Check this drive's Recycle Bin settings.",
             0x8027003F => "Windows reported a read-only item. Check its attributes and try again.",
-            _ when IsPermissionFailure(result) => "Windows denied access. Check folder permissions, then try again.",
-            0x80270037 => "This folder is too large for the Recycle Bin. Increase this drive's Recycle Bin limit, then try again.",
-            0x80270036 or 0x8027003A => "The Recycle Bin is unavailable for this folder. Check this drive's Recycle Bin settings.",
+            _ when IsPermissionFailure(result) => "Windows denied access. Check permissions, then try again.",
+            0x80270037 => "This item is too large for the Recycle Bin. Increase this drive's Recycle Bin limit, then try again.",
+            0x80270036 or 0x8027003A => "The Recycle Bin is unavailable for this item. Check this drive's Recycle Bin settings.",
             0x80270038 or 0x8027001D or 0x8027001E => "This path is too long for Windows recycling. Open it in File Explorer to review it.",
             0x80070070 or 0x80270032 or 0x80270033 => "Windows has insufficient space to complete recycling.",
             _ => null
@@ -196,10 +258,11 @@ internal static class FolderRecycler
     }
 
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-    private sealed class RecycleSink(FolderDeletionTarget target, CancellationToken token,
+    private sealed class RecycleSink(DeletionTarget target, CancellationToken token,
         Action<string, object>? diagnostic, Action? validateContents) : IFileOperationProgressSink
     {
         public bool CannotRecycle { get; private set; }
+        public bool TransferAllowed { get; private set; }
         public string? ValidationError { get; private set; }
         public string? RecycledPath { get; private set; }
         public int Result { get; private set; }
@@ -209,6 +272,7 @@ internal static class FolderRecycler
         public bool DeniedPathsAgree { get; private set; } = true;
         public bool RootCompleted { get; private set; }
         public int CallbackCount { get; private set; }
+
         public int StartOperations() => token.IsCancellationRequested ? CancelledHResult : 0;
         public int FinishOperations(int result) { FinishResult = result; return 0; }
         public int PreDeleteItem(uint flags, IShellItem item)
@@ -224,10 +288,11 @@ internal static class FolderRecycler
                 item.GetDisplayName(0x80058000, out string path);
                 if (path.Equals(target.Path, StringComparison.OrdinalIgnoreCase)) { target.ValidateCurrent(); validateContents?.Invoke(); }
                 else if (!path.StartsWith(target.Path + "\\", StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Windows requested a folder outside the confirmed location.");
+                    throw new IOException("Windows requested an item outside the confirmed location.");
                 // A recursive callback belongs to the operation already
                 // authorized for the root. Do not require the old root to
                 // still exist after Windows has moved it to the Recycle Bin.
+                TransferAllowed = true;
                 return 0;
             }
             catch (Exception ex) { ValidationError = ex.Message; return unchecked((int)0x80004005); }
@@ -277,6 +342,20 @@ internal static class FolderRecycler
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
     private static extern int SHCreateItemFromParsingName(string path, nint context, ref Guid id, out IShellItem item);
 
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetKnownFolderItem(ref Guid folder, uint flags, nint token, ref Guid id, out IShellItem item);
+
+    [ComImport, Guid("00ADB003-BDE9-45C6-8E29-D09F9353E108"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ITransferSource
+    {
+        void Advise(nint sink, out uint cookie);
+        void Unadvise(uint cookie);
+        void SetProperties(nint properties);
+        void OpenItem(IShellItem item, uint flags, ref Guid id, out nint resource);
+        void MoveItem(IShellItem item, IShellItem destination, [MarshalAs(UnmanagedType.LPWStr)] string name, uint flags, out IShellItem result);
+        [PreserveSig] int RecycleItem(IShellItem item, IShellItem recycleBin, uint flags, out IShellItem? result);
+    }
+
     // Full vtables are required even though this feature only calls delete.
     [ComImport, Guid("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IFileOperation
@@ -306,7 +385,7 @@ internal static class FolderRecycler
     [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IShellItem
     {
-        void BindToHandler(nint context, ref Guid handler, ref Guid id, out nint result);
+        void BindToHandler(nint context, ref Guid handler, ref Guid id, out ITransferSource result);
         void GetParent(out IShellItem parent);
         void GetDisplayName(uint type, [MarshalAs(UnmanagedType.LPWStr)] out string name);
         void GetAttributes(uint mask, out uint attributes);

@@ -340,8 +340,6 @@ public sealed partial class DiskAccess
     [DllImport("ntdll.dll")]
     private static extern unsafe int NtSetInformationFile(SafeFileHandle handle, nint* statusBlock, void* information, uint length, int kind);
 
-    [DllImport("ntdll.dll")]
-    private static extern uint RtlNtStatusToDosError(int status);
 
     private LeftoverDirectoryLease PinLeftoverDirectories(string path, bool destination, CancellationToken token)
     {

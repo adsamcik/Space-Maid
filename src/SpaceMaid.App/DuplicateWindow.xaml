@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Duplicates and storage" Width="1060" Height="760" MinWidth="760" MinHeight="600"
-        WindowStartupLocation="CenterOwner" Closing="Window_Closing">
+        WindowStartupLocation="CenterOwner" Closing="Window_Closing" ContentRendered="Window_ContentRendered">
     <Grid Margin="18">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <StackPanel>
@@ -28,6 +28,7 @@
         </StackPanel>
         <DockPanel Grid.Row="1" Margin="0,0,0,8">
             <Button x:Name="ContinueButton" Content="Next page" Click="Continue_Click" DockPanel.Dock="Right" IsEnabled="False" Padding="12,4"/>
+            <Button x:Name="RetryButton" Content="Retry unavailable" Click="Retry_Click" DockPanel.Dock="Right" IsEnabled="False" Padding="12,4" Margin="0,0,7,0" ToolTip="Recheck deferred or unreadable files using the current read limit. Completed comparisons stay."/>
             <TextBlock x:Name="SummaryText" Text="Choose Find duplicates to compare this scanned location." TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0"/>
         </DockPanel>
         <Grid Grid.Row="2">

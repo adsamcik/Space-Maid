@@ -43,7 +43,7 @@ internal sealed partial class FileOperations(Func<INtfsLayoutSource?>? ntfsSourc
 
     public Task<ScanSnapshot> RecheckAsync(ScanSnapshot scan, IEnumerable<ScanRecheckRequest> requests,
         CancellationToken token = default, Action<string, object>? diagnostic = null)
-        => _disk.RecheckAsync(scan, requests, token, diagnostic);
+        => Task.Run(() => _disk.RecheckAsync(scan, requests, token, diagnostic), token);
 
     public Task<OpportunityReviewValidation> ReviewCleanupAsync(ScanSnapshot scan, IReadOnlyList<Opportunity> selected,
         CancellationToken token = default, Action<string, object>? diagnostic = null, OpportunityDiscovery? discover = null,
@@ -67,7 +67,10 @@ internal sealed partial class FileOperations(Func<INtfsLayoutSource?>? ntfsSourc
     internal Task<FolderDeletionTarget> CaptureRecycleTargetAsync(ScanSnapshot scan, int link, CancellationToken token)
         => Task.Run(() => FolderDeletionTarget.FromScan(scan, link, Files), token);
 
-    public Task<RecycleResult> RecycleAsync(FolderDeletionTarget target, nint owner, CancellationToken token,
+    public Task<DeletionTarget> PrepareExploreDeletionAsync(ScanSnapshot scan, int link, CancellationToken token)
+        => Task.Run(() => DeletionTarget.FromExploreSelection(scan, link, Files), token);
+
+    public Task<RecycleResult> RecycleAsync(DeletionTarget target, nint owner, CancellationToken token,
         Action<string, object>? diagnostic = null) => FolderRecycler.RecycleAsync(target, owner, token, diagnostic);
 
     internal Task<RecycleResult> RetryRecycleWithAdministratorAsync(FolderDeletionTarget target, nint owner,
@@ -163,6 +166,9 @@ internal sealed partial class FileOperations(Func<INtfsLayoutSource?>? ntfsSourc
             }
         }, token);
 
+    public Task DeletePermanentlyAsync(DeletionTarget target, CancellationToken token, Action mutationStarted)
+        => CleanupMutationLease.RunAsync(() => Task.Run(() => target.DeleteManually(token, mutationStarted), token), token);
+
     public Task<CleanupBatchResult> ExecuteCleanupAsync(CleanupPlan plan, nint owner,
         IProgress<CleanupProgress> progress, CancellationToken token, Action<string, object> diagnostic,
         IReadOnlyDictionary<string, WorktreeCleanupPolicy>? checkedWorktrees = null, OpportunityDiscovery? discover = null)
@@ -171,6 +177,9 @@ internal sealed partial class FileOperations(Func<INtfsLayoutSource?>? ntfsSourc
 
     public Task<CloudFileState?> InspectCloudAsync(string path, CancellationToken token = default)
         => Task.Run(() => { token.ThrowIfCancellationRequested(); return CloudFiles.Inspect(path, Files); }, token);
+
+    public Task<CloudFileInspection> InspectCloudDetailedAsync(string path, CancellationToken token = default)
+        => Task.Run(() => { token.ThrowIfCancellationRequested(); return CloudFiles.InspectDetailed(path, Files); }, token);
 
     public Task<OnlineOnlyPlan> PrepareOnlineOnlyAsync(ScanSnapshot scan, int link, CancellationToken token)
         => Task.Run(() => CloudFiles.Prepare(scan, link, token, Files), token);
@@ -183,6 +192,9 @@ internal sealed partial class FileOperations(Func<INtfsLayoutSource?>? ntfsSourc
 
     public Task<CloudFolderUsage> MeasureCloudFolderUsageAsync(string path, CancellationToken token)
         => Task.Run(() => CloudFiles.MeasureUsage(path, Files, token), token);
+
+    public Task<CloudDirectoryListing> ReadCloudDirectoryPageAsync(string path, CloudDirectoryContinuation? continuation, CancellationToken token)
+        => Task.Run(() => CloudFiles.ReadDirectoryPage(path, continuation, token, Files), token);
 
     // Execute reports partial cancellation, so it must run even if the token
     // was cancelled before scheduling, rather than returning a cancelled Task.

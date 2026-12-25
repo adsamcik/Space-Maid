@@ -95,12 +95,15 @@ public partial class MainWindow
 
     private async Task<PreparedExplorer> PrepareExplorerRefreshAsync(ScanSnapshot scan,
         IReadOnlyDictionary<int, SpaceKind> kinds, string[] expanded, string selected, string[] selectedPaths,
-        ScanSortColumn column, bool descending, bool preferLogicalSize, CancellationToken token, string? mapPath = null)
+        ScanSortColumn column, bool descending, bool preferLogicalSize, CancellationToken token, string? mapPath = null,
+        IReadOnlyList<(int Link, EntryRemoval Removal)>? removed = null)
     {
         await _classificationReady.WaitAsync(token);
         return await Task.Run(() =>
         {
             var rows = new ExplorerRows(scan) { PreferLogicalSize = preferLogicalSize };
+            if (removed is not null)
+                foreach (var (link, removal) in removed) rows.MarkRemoved(link, removal);
             var childOrders = new Dictionary<int, int[]>();
             var mapOrders = new Dictionary<int, int[]>();
             // Build the compact visible index before attaching it to WPF. None
@@ -112,14 +115,18 @@ public partial class MainWindow
                     || scan.IsUnmeasuredDirectory(entry.FileIndex)) continue;
                 rows.Expand(link, PreparedChildOrder(scan, entry.FileIndex, childOrders, column, descending, rows.UseAllocation, token));
             }
-            while (scan.FindEntry(selected) is null
-                && Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(selected)) is { } parent) selected = parent;
-            int selection = scan.FindEntry(selected) ?? -1;
+            int selection = -1;
+            for (string? path = selected; path is not null; path = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(path)))
+            {
+                if (scan.FindEntry(path) is not { } link || scan.EntryPath(link) != path) continue;
+                selection = link;
+                break;
+            }
             var selectedRows = rows.RowsForLinks(selectedPaths.Select(path => scan.FindEntry(path) is { } link
                 && scan.EntryPath(link) == path ? link : (int?)null).OfType<int>().ToArray());
             if (selectedRows.Length > 0 && !selectedRows.Any(row => row.Entry.LinkIndex == selection))
                 selection = selectedRows[0].Entry.LinkIndex;
-            else if (selectedRows.Length == 0 && selectedPaths.Length == 1)
+            else if (selectedRows.Length == 0 && selectedPaths.Length <= 1)
                 selectedRows = rows.RowsForLinks([selection]);
             int? mapFolder = mapPath is null ? null : scan.FindEntry(mapPath);
             var presentation = PrepareEntry(scan, rows, selection, kinds, childOrders, mapOrders, column, descending, token, mapFolder);
@@ -168,7 +175,8 @@ public partial class MainWindow
                 // changing the folder shown by the map and breadcrumb.
                 var prepared = await PrepareExplorerRefreshAsync(scan, _kinds,
                     _explorer!.ExpandedPaths(), scan.EntryPath(_selectedLink) ?? scan.RootPath, SelectedTreePaths(),
-                    column, descending, preferLogicalSize, token, _currentPath);
+                    column, descending, preferLogicalSize, token, _currentPath,
+                    _explorer.RemovedLinks.Select(pair => (pair.Key, pair.Value)).ToArray());
                 token.ThrowIfCancellationRequested();
                 if (_closing || !ReferenceEquals(_snapshot, scan)) return;
                 var viewport = CaptureTreeViewport();
@@ -374,8 +382,14 @@ public partial class MainWindow
             {
                 if (!failed && _work is null && _snapshot is not null) StatusText.Text = _scanStatus;
                 DrainExplorerRecheck();
+                TryRefreshAfterDeletions();
             }
         }
+    }
+
+    private async Task WaitForExplorerBrowseAsync(CancellationToken token)
+    {
+        while (_browseIdle is { } browsing) await browsing.Task.WaitAsync(token);
     }
 
     private void SelectTree(int link)
@@ -395,6 +409,7 @@ public partial class MainWindow
 
     internal Task NavigateToEntryAsync(int link) => BrowseAsync(async token =>
     {
+        if (_explorer!.IsInRemovedBranch(link)) return;
         var scan = _snapshot!;
         var ancestors = AncestorLinks(scan, link);
         while (ancestors.TryPop(out int ancestor))
@@ -457,6 +472,13 @@ public partial class MainWindow
         if (SpaceTree.SelectedItem is not ExplorerRow row || (!_selectionIsGroup && _selectedLink == row.Entry.LinkIndex)) return;
         _selectedLink = row.Entry.LinkIndex;
         _selectionIsGroup = false;
+        if (row.IsRemoved)
+        {
+            EntryDetail.DataContext = row;
+            EntryDetail.Visibility = Visibility.Visible;
+            SelectedEntryPath.Visibility = Visibility.Visible;
+            return;
+        }
         await BrowseAsync(token => DisplayEntryAsync(_selectedLink, token));
     }
     private void Tree_MouseDown(object sender, MouseButtonEventArgs e)
@@ -467,7 +489,7 @@ public partial class MainWindow
         {
             _selectionIsGroup = false;
             UpdateExplorerActions();
-            if (e.ChangedButton == MouseButton.Right && item.DataContext is ExplorerRow row && CanUseFolderMenu(row.Scan))
+            if (e.ChangedButton == MouseButton.Right && item.DataContext is ExplorerRow row && CanOpenEntryMenu(row.Scan))
             {
                 // Avoid ListBox selection triggering async navigation before menu opening.
                 e.Handled = SelectContextEntry(row.Scan, row.Entry.LinkIndex, preserveSelection: item.IsSelected);
@@ -535,7 +557,9 @@ public partial class MainWindow
     private void View_Changed(object sender, RoutedEventArgs e)
     {
         if (ExplorePanel is null || OpportunitiesPanel is null || PreliminaryPanel is null || PhotosPanel is null || AppsPanel is null) return;
-        ExplorePanel.Visibility = ExploreTab.IsChecked == true && _preliminary is null ? Visibility.Visible : Visibility.Collapsed;
+        bool showExplore = ExploreTab.IsChecked == true && _preliminary is null;
+        ExploreStart.Visibility = showExplore && _explorer is null ? Visibility.Visible : Visibility.Collapsed;
+        ExplorePanel.Visibility = showExplore && _explorer is not null ? Visibility.Visible : Visibility.Collapsed;
         PreliminaryPanel.Visibility = ExploreTab.IsChecked == true && _preliminary is not null ? Visibility.Visible : Visibility.Collapsed;
         OpportunitiesPanel.Visibility = OpportunitiesTab.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         PhotosPanel.Visibility = PhotosTab.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;

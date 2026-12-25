@@ -17,7 +17,7 @@ public partial class PhotosView : UserControl
     private readonly object _taskGate = new();
     private bool _shuttingDown, _busy, _started;
     private bool _noticeVisible;
-    private enum EmptyAction { Add, Browse, Analyze, Refresh, Retry }
+    private enum EmptyAction { Add, Browse, Analyze, Refresh, Retry, ReloadCollections }
     private EmptyAction _emptyAction;
     private PhotoCollection? Collection => (CollectionList.SelectedItem as PhotoDisplayCollection)?.Value;
     internal PhotosView(IExtensionHost host, PhotoCatalog catalog, CancellationToken lifetime)
@@ -66,10 +66,11 @@ public partial class PhotosView : UserControl
             case EmptyAction.Analyze: Analyze_Click(sender, e); break;
             case EmptyAction.Refresh: await DiscoverCurrentAsync(); break;
             case EmptyAction.Retry: SetNotice("", false); await LoadPageAsync(); break;
+            case EmptyAction.ReloadCollections: await LoadCollectionsAsync(); break;
         }
     }
 
-    private void UpdateEmptyState(PhotoCollection? collection, string? lastJob)
+    private void UpdateEmptyState(PhotoCollection? collection, PhotoJobStatus? lastJob)
     {
         var empty = FileList.Items.Count == 0;
         UpdateDisplayControls();
@@ -79,12 +80,16 @@ public partial class PhotosView : UserControl
             SetEmpty("No photo folders", "", EmptyAction.Add, "Add folder");
         else if (_discovering)
             SetEmpty("Finding photos…", "", EmptyAction.Browse, "Browse photos");
+        else if (PhotoDiscoveryRecovery.For(collection, lastJob) is { } recovery)
+            SetEmpty(recovery.Title, recovery.Message, EmptyAction.Refresh, "Refresh");
         else if (_mode == PhotoMode.Families)
             SetEmpty("No related files found", "", EmptyAction.Browse, "Browse photos");
         else if (_mode == PhotoMode.Duplicates && collection.Count > 0)
         {
-            var analyzed = lastJob?.StartsWith("Analysis", StringComparison.Ordinal) == true && lastJob.Contains("Completed", StringComparison.Ordinal);
-            SetEmpty("No verified duplicates", analyzed ? "" : "Analyze photos to compare file contents.",
+            var analyzed = lastJob?.ContentComparisonComplete == true;
+            var interrupted = lastJob is { Kind: "Analysis", State: "Interrupted" or "Failed" or "NeedsAttention" };
+            SetEmpty(interrupted ? "Comparison incomplete" : "No verified duplicates",
+                analyzed ? lastJob!.Message ?? "" : interrupted ? (lastJob!.Message ?? "Some file contents could not be verified.") + " Analyze photos to retry the comparison." : "Analyze photos to compare file contents.",
                 analyzed ? EmptyAction.Browse : EmptyAction.Analyze, analyzed ? "Browse photos" : "Analyze photos");
         }
         else SetEmpty("No photos found", "No supported photo filenames in this folder.", EmptyAction.Refresh, "Refresh");
@@ -98,14 +103,15 @@ public partial class PhotosView : UserControl
         EmptySymbol.Visibility = action == EmptyAction.Add ? Visibility.Collapsed : Visibility.Visible;
         EmptyActionButton.Visibility = Visibility.Visible;
     }
-    private void UpdateCoverageNotice(PhotoCollection collection, string? lastJob)
+    private void UpdateCoverageNotice(PhotoCollection collection, PhotoJobStatus? lastJob)
     {
-        FreshnessText.Text = _discovering ? "Preliminary" : collection.Status.StartsWith("Incomplete", StringComparison.Ordinal) ? "Incomplete" :
-            collection.Status.Contains("Interrupted", StringComparison.OrdinalIgnoreCase) || lastJob?.Contains("Interrupted", StringComparison.Ordinal) == true ? "Interrupted" :
-            collection.Status.Contains("failed", StringComparison.OrdinalIgnoreCase) || lastJob?.Contains("Failed", StringComparison.Ordinal) == true || lastJob?.Contains("NeedsAttention", StringComparison.Ordinal) == true ? "Needs attention" :
-            collection.Status == "Not discovered" ? "Not discovered" : "";
+        FreshnessText.Text = _discovering ? "Preliminary" : PhotoDiscoveryRecovery.For(collection, lastJob)?.Badge ?? (
+            collection.Status.Contains("Interrupted", StringComparison.OrdinalIgnoreCase) || lastJob?.State == "Interrupted" ? "Interrupted" :
+            collection.Status.Contains("failed", StringComparison.OrdinalIgnoreCase) || lastJob?.State is "Failed" or "NeedsAttention" ? "Needs attention" :
+            lastJob?.MetadataLimited == true ? "Metadata limited" :
+            collection.Status == "Not discovered" ? "Not discovered" : "");
         FreshnessText.Visibility = FreshnessText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-        FreshnessText.ToolTip = collection.Status + (lastJob is null ? "" : "\n" + lastJob) + (collection.Coverage is null ? "" : "\n" + collection.Coverage);
+        FreshnessText.ToolTip = collection.Status + (lastJob is null ? "" : "\n" + lastJob.Summary) + (collection.Coverage is null ? "" : "\n" + collection.Coverage);
     }
     private void Columns_Click(object sender, RoutedEventArgs e)
     { if (sender is Button { ContextMenu: { } menu } button) { menu.PlacementTarget = button; menu.IsOpen = true; } }
@@ -126,8 +132,9 @@ public partial class PhotosView : UserControl
         PageButtons.Visibility = _total > PhotoCatalog.PageSize ? Visibility.Visible : Visibility.Collapsed;
         EmptyActionButton.IsEnabled = !_busy;
         if (_discovering) { FreshnessText.Text = "Preliminary"; FreshnessText.Visibility = Visibility.Visible; }
-        AddButton.IsEnabled = !_busy; RefreshButton.IsEnabled = AnalyzeButton.IsEnabled = !_busy && Collection is not null;
-        CollectionList.IsEnabled = !_discovering; CancelButton.Visibility = _busy ? Visibility.Visible : Visibility.Collapsed;
+        AddButton.IsEnabled = !_busy; RefreshButton.IsEnabled = AnalyzeButton.IsEnabled = !_busy && !_collectionReloadRequired && Collection is not null;
+        CollectionOptionsButton.IsEnabled = ChangeLocationMenu.IsEnabled = RemoveCollectionMenu.IsEnabled = !_busy && !_collectionReloadRequired && hasCollection;
+        CollectionList.IsEnabled = !_discovering && !_changingCollection; CancelButton.Visibility = _busy ? Visibility.Visible : Visibility.Collapsed;
         PreviousButton.IsEnabled = _page > 0; NextButton.IsEnabled = (_page + 1L) * PhotoCatalog.PageSize < _total;
         BrowseTab.IsEnabled = DuplicatesTab.IsEnabled = FamiliesTab.IsEnabled = true;
         FileList.IsEnabled = true;

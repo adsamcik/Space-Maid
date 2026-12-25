@@ -47,7 +47,7 @@ internal static class CursorChatCleanup
         if (!members.Any(member => member.RelativePath == "store.db" && !member.IsDirectory))
             throw new InvalidOperationException("The Cursor CLI chat has no supported store.db. The folder was kept.");
         long bytes = members.Where(member => !member.IsDirectory).Sum(member => member.Identity.Length);
-        var target = FolderDeletionTarget.CaptureCurrent(path, bytes);
+        var target = FolderDeletionTarget.CaptureCurrent(path, bytes, files);
         if (ReadPath(files, path, directory: true) != members[0].Identity)
             throw new IOException("The Cursor chat folder changed during inspection. Inspect it again.");
         return new(path, Array.AsReadOnly(members.OrderBy(member => member.RelativePath, StringComparer.Ordinal).ToArray()), target);

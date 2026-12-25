@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using SpaceMaid.App;
 using SpaceMaid.Core.Analysis;
+using SpaceMaid.Core.IO;
+using SpaceMaid.Core.Scanning;
 using Xunit;
 
 namespace SpaceMaid.Tests;
@@ -41,33 +43,33 @@ public sealed class SilentRecyclingTests
 
     [Theory]
     [Trait("Stage", "System")]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WindowsUnrecyclableSparseFixtureIsKeptWithoutDialogsOrPermanentFallback(bool administratorRetry)
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task WindowsUnrecyclableSparseFixtureIsKeptWithoutDialogsOrPermanentFallback(bool recycleFolder, bool administratorRetry)
     {
         using var fixture = new TestDirectory();
         string folder = Directory.CreateDirectory(Path.Join(fixture.Path, "too-large-build")).FullName;
         string file = Path.Join(folder, "owned-sparse.bin");
         byte[] contents = "Owned sparse fixture"u8.ToArray();
-        File.WriteAllBytes(file, contents);
-        const long logicalLength = 1L << 40;
-        using (var sparse = File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
-        {
-            // Sparse metadata creates an oversized Recycle Bin candidate
-            // without allocating its logical size or changing drive settings.
-            Assert.True(DeviceIoControl(sparse.SafeFileHandle, 0x000900C4, 0, 0, 0, 0, out _, 0),
-                new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()).Message);
-            sparse.SetLength(logicalLength);
-        }
-        var target = FolderDeletionTarget.CaptureCurrent(folder, logicalLength);
+        long logicalLength = CreateOversizedFixtureFile(file, contents);
+        var scan = await new VolumeScanner().ScanAsync(folder, preferFast: false);
+        var target = DeletionTarget.FromExploreSelection(scan, recycleFolder ? -1 : scan.FindEntry(file)!.Value,
+            DiskAccess.Default);
         var events = new List<string>();
-        var outcome = await RecycleWithoutWindows(target, (name, _) => events.Add(name), administratorRetry);
+        object? finish = null;
+        var outcome = await RecycleWithoutWindows(target, (name, data) =>
+        {
+            events.Add(name);
+            if (name == "recycle-native-finish") finish = data;
+        }, administratorRetry);
         try
         {
-            // Native Windows first considers recycling, then requests a transfer
-            // without TSF_DELETE_RECYCLE_IF_POSSIBLE. The live guard must reject it.
-            Assert.Null(outcome.Result); Assert.IsType<IOException>(outcome.Error);
-            Assert.Contains("recycle-delete-blocked", events);
+            // Folder recycling's callback rejects the Shell's separate
+            // request for a permanent transfer. The file API refuses directly.
+            Assert.Null(outcome.Result);
+            Assert.True(outcome.Error is RecycleUnavailableException, $"{outcome.Error}\nShell result: {finish}");
+            if (recycleFolder) Assert.Contains("recycle-delete-blocked", events);
             Assert.DoesNotContain("recycle-verified", events);
             Assert.True(Directory.Exists(folder)); Assert.Equal(logicalLength, new FileInfo(file).Length);
             using var preserved = File.OpenRead(file);
@@ -76,12 +78,25 @@ public sealed class SilentRecyclingTests
         }
         finally
         {
-            if (outcome.Result?.RecycledPath is { } unexpected) DeletionTests.RestoreFixture(unexpected, folder);
+            if (outcome.Result?.RecycledPath is { } unexpected) DeletionTests.RestoreFixture(unexpected, target.Path);
         }
     }
 
+    internal static long CreateOversizedFixtureFile(string file, byte[] contents)
+    {
+        File.WriteAllBytes(file, contents);
+        const long logicalLength = 1L << 40;
+        using var sparse = File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        // Exercise the real Recycle Bin refusal without filling the drive or
+        // changing drive settings.
+        Assert.True(DeviceIoControl(sparse.SafeFileHandle, 0x000900C4, 0, 0, 0, 0, out _, 0),
+            new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()).Message);
+        sparse.SetLength(logicalLength);
+        return logicalLength;
+    }
+
     private static async Task<(RecycleResult? Result, Exception? Error)> RecycleWithoutWindows(
-        FolderDeletionTarget target, Action<string, object>? diagnostic = null, bool administratorRetry = false)
+        DeletionTarget target, Action<string, object>? diagnostic = null, bool administratorRetry = false)
     {
         uint nativeThread = 0;
         var windows = new HashSet<nint>();
@@ -92,7 +107,7 @@ public sealed class SilentRecyclingTests
             diagnostic?.Invoke(name, data);
         }
         var operation = administratorRetry
-            ? FolderRecycler.RetryWithAdministratorAsync(target, 0, cancellation.Token, Observe)
+            ? FolderRecycler.RetryWithAdministratorAsync(Assert.IsType<FolderDeletionTarget>(target), 0, cancellation.Token, Observe)
             : FolderRecycler.RecycleAsync(target, 0, cancellation.Token, Observe);
         var timer = Stopwatch.StartNew();
         while (!operation.IsCompleted && timer.Elapsed < TimeSpan.FromSeconds(20))
