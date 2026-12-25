@@ -164,19 +164,19 @@ public sealed partial class DesktopTests
         app.ThemeMode = originalTheme;
 #pragma warning restore WPF0001
         window.SetScanTarget(@"G:\");
-        Draw("empty-map", 1020, 790);
-        Assert.True(((TextBlock)window.FindName("MapHint")).IsVisible);
-        Assert.False(detail.IsVisible);
-        listView.IsChecked = true;
-        Draw("empty-list", 1020, 790);
-        Assert.True(((TextBlock)window.FindName("TreeHint")).IsVisible);
-        Assert.InRange(((Border)window.FindName("MapPane")).ActualHeight, 0, 1);
+        Draw("empty", 1020, 790);
+        Assert.True(((StackPanel)window.FindName("ExploreStart")).IsVisible);
+        Assert.True(((Button)window.FindName("ScanButton")).IsEnabled);
+        Assert.False(list.IsVisible || map.IsVisible || detail.IsVisible || views.IsVisible);
+        Assert.Empty(tree.Items);
+        Assert.Empty(map.Buttons);
 
         using var pathFixture = new TestDirectory();
         string folder = Directory.CreateDirectory(Path.Join(pathFixture.Path, "Documents")).FullName;
         File.WriteAllBytes(Path.Join(folder, "notes.txt"), new byte[4096]);
         window.SetScanTarget(pathFixture.Path);
         Complete(window.ScanCurrentPathAsync());
+        Assert.False(((StackPanel)window.FindName("ExploreStart")).IsVisible);
         mapView.IsChecked = true;
         Complete(window.NavigatePathAsync(folder));
         Assert.Equal(folder, Assert.IsType<ExplorerRow>(tree.SelectedItem).Path);
